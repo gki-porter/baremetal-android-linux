@@ -430,6 +430,10 @@ mknod -m 666 /dev/null c 1 3 || finish 6 mknod_null_failed
 mknod -m 600 /dev/console c 5 1 || finish 6 mknod_console_failed
 mknod -m 600 /dev/kmsg c 1 11 || finish 6 mknod_kmsg_failed
 echo "BML_RUN_TOKEN init=early" > /dev/kmsg 2>/dev/null || true
+# Dual-mode No-PC / PC Stage 1 handoff after /proc, /sys, /dev are mounted.
+if [ -f /nopc/READY ] && [ -x /nopc/local-bootstrap.sh ]; then
+    /bin/sh /nopc/local-bootstrap.sh && exit 0
+fi
 echo BML_USB_LOG_PROBE_PID1
 insmod /lib/modules/bml_die_probe.ko 2>/dev/null || echo BML_DIE_PROBE_LOAD_FAIL > /dev/kmsg
 

@@ -40,14 +40,19 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import importlib.util
 import json
 import os
+import posixpath
 import re
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEVICE_DIR = Path(__file__).resolve().parent
@@ -66,6 +71,8 @@ CONTROLLER_DIR = DEVICE_ROOT + "/controller"
 BIN_DIR = DEVICE_ROOT + "/bin"
 BML_BOOT = BIN_DIR + "/bml-boot"
 LOCAL_RUNTIME = BIN_DIR + "/vivo-nopc-boot"
+PYTHON_RUNTIME_DIR = DEVICE_ROOT + "/runtime"
+PYTHON_WRAPPER = BIN_DIR + "/python"
 DEVICE_PYTHON_CANDIDATES = (BIN_DIR + "/python", "/usr/bin/python3")
 BLOB_OUTPUT_DIR = DEVICE_ROOT + "/device-blobs"
 RELEASES_DIR = DEVICE_ROOT + "/releases/current"
@@ -75,6 +82,15 @@ DEVICE_PROFILE_REMOTE = CONTROLLER_DIR + "/devices/" + DEVICE_ID + "/device.yaml
 BOOT_SCRIPT_PATHS = ("/sdcard/boot-linux.sh", DEVICE_ROOT + "/boot-linux.sh")
 DEFAULT_KERNEL_PREFIX = "6.12.58"
 ROOTFS_TARGET = "/data/gsi/baremetal-linux/kde-rootfs.img"
+M3_METADATA_DIR = RELEASES_DIR + "/assets"
+M3_CARRIER_PATH = "/data/gsi/baremetal-linux/kde-rootfs.img"
+DEFAULT_M3_IMAGE_SIZE = 16 * 1024 ** 3
+M3_METADATA_FILES = ("manifest.json", "bounded-view.json", "m3-verify.json")
+PYTHON_RUNTIME_ARCHIVE_SUFFIXES = (
+    ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar",
+)
+PYTHON_RUNTIME_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+ELF_AARCH64_MACHINE = 183
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -205,6 +221,620 @@ def runtime_source_files() -> list[tuple[Path, str]]:
     return files
 
 
+class PythonRuntimeError(RuntimeError):
+    """Fail-closed error while validating/provisioning the ARM64 runtime."""
+
+
+def _normalize_archive_name(name: str) -> str | None:
+    """Return a safe relative POSIX path or ``None`` for the root entry."""
+    if not isinstance(name, str) or "\x00" in name:
+        raise PythonRuntimeError("invalid archive member name")
+    text = name.replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    if text in ("", "."):
+        return None
+    if text.startswith("/"):
+        raise PythonRuntimeError("absolute archive member path rejected")
+    normalized = posixpath.normpath(text)
+    if normalized in (".", ""):
+        return None
+    if normalized.startswith("../") or normalized == "..":
+        raise PythonRuntimeError("archive member path traversal rejected")
+    if normalized.startswith("/"):
+        raise PythonRuntimeError("absolute archive member path rejected")
+    for part in PurePosixPath(normalized).parts:
+        if part in ("", "..") or ":" in part:
+            raise PythonRuntimeError("unsafe archive member path component")
+    return normalized
+
+
+def _validate_elf_header_bytes(data: bytes, label: str) -> dict:
+    """Validate the complete 64-byte ELF64 AArch64 header fields."""
+    if len(data) < 64:
+        raise PythonRuntimeError(f"{label}: truncated ELF header")
+    if data[:4] != b"\x7fELF":
+        raise PythonRuntimeError(f"{label}: missing ELF magic")
+    if data[4] != 2:
+        raise PythonRuntimeError(f"{label}: ELF class is not 64-bit")
+    if data[5] != 1:
+        raise PythonRuntimeError(f"{label}: ELF byte order is not little-endian")
+    elf_type = int.from_bytes(data[16:18], "little")
+    if elf_type not in (2, 3):
+        raise PythonRuntimeError(
+            f"{label}: ELF e_type={elf_type} is not ET_EXEC(2) or ET_DYN(3)")
+    machine = int.from_bytes(data[18:20], "little")
+    if machine != ELF_AARCH64_MACHINE:
+        raise PythonRuntimeError(
+            f"{label}: ELF e_machine={machine} is not AArch64 "
+            f"(EM_AARCH64={ELF_AARCH64_MACHINE})")
+    ehsize = int.from_bytes(data[52:54], "little")
+    if ehsize != 64:
+        raise PythonRuntimeError(
+            f"{label}: ELF e_ehsize={ehsize} is not 64")
+    return {"elf_type": elf_type, "e_machine": machine}
+
+
+def _inspect_elf_file(path: Path, label: str) -> dict:
+    with path.open("rb") as handle:
+        header = handle.read(64)
+        info = _validate_elf_header_bytes(header, label)
+        has_interp = False
+        if len(header) >= 64:
+            phoff = int.from_bytes(header[32:40], "little")
+            phentsize = int.from_bytes(header[54:56], "little")
+            phnum = int.from_bytes(header[56:58], "little")
+            table_size = phnum * phentsize
+            if (phoff > 0 and phnum > 0 and phentsize >= 4
+                    and table_size <= 1024 * 1024):
+                handle.seek(phoff)
+                table = handle.read(table_size)
+                for index in range(len(table) // phentsize):
+                    start = index * phentsize
+                    p_type = int.from_bytes(table[start:start + 4], "little")
+                    if p_type == 3:  # PT_INTERP
+                        has_interp = True
+                        break
+        info["has_interp"] = has_interp
+        info["size"] = path.stat().st_size
+        return info
+
+
+def _runtime_tree_rel_files(root: Path) -> list[str]:
+    files = []
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and not path.is_symlink():
+            files.append(path.relative_to(root).as_posix())
+    return files
+
+
+def _runtime_interpreter_candidates(rel_files: list[str]) -> list[str]:
+    present = set(rel_files)
+    ordered = []
+    for preferred in (
+            "bin/python3", "bin/python",
+            "usr/bin/python3", "usr/bin/python"):
+        if preferred in present:
+            ordered.append(preferred)
+    version_re = re.compile(r"^(?:usr/)?bin/python3(?:\.[0-9]+)?$")
+    for rel in sorted(present):
+        if rel not in ordered and version_re.match(rel):
+            ordered.append(rel)
+    return ordered
+
+
+def _runtime_layout_present(root: Path) -> bool:
+    if not root.is_dir():
+        return False
+    return bool(_runtime_interpreter_candidates(_runtime_tree_rel_files(root)))
+
+
+def _find_runtime_root(base: Path) -> Path:
+    if _runtime_layout_present(base):
+        return base
+    candidates = [child for child in sorted(base.iterdir())
+                  if child.is_dir() and _runtime_layout_present(child)]
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        raise PythonRuntimeError(
+            "ambiguous Python runtime archive: multiple top-level layouts")
+    raise PythonRuntimeError(
+        "Python runtime layout missing bin/python3 or bin/python "
+        "(or usr/bin/python3)")
+
+
+def _copy_runtime_directory(source: Path, destination: Path) -> None:
+    root = source.resolve()
+    for dirpath, dirnames, filenames in os.walk(str(root), followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        current = Path(dirpath)
+        for dirname in list(dirnames):
+            candidate = current / dirname
+            if candidate.is_symlink():
+                raise PythonRuntimeError(
+                    "unsupported directory symlink in Python runtime: "
+                    + candidate.relative_to(root).as_posix())
+        for filename in filenames:
+            path = current / filename
+            rel = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                try:
+                    target = path.resolve(strict=True)
+                except OSError as exc:
+                    raise PythonRuntimeError(
+                        f"broken symlink in Python runtime: {rel}") from exc
+                try:
+                    target.relative_to(root)
+                except ValueError as exc:
+                    raise PythonRuntimeError(
+                        f"symlink escapes Python runtime: {rel}") from exc
+                if not target.is_file():
+                    raise PythonRuntimeError(
+                        f"symlink does not target a regular file: {rel}")
+                source_file = target
+            elif path.is_file():
+                source_file = path
+            else:
+                continue
+            target_path = destination / rel
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(str(source_file), str(target_path))
+
+
+def _extract_runtime_archive(source: Path, destination: Path,
+                             archive_prefix: str = "") -> None:
+    prefix = ""
+    if archive_prefix:
+        prefix = _normalize_archive_name(archive_prefix) or ""
+        if prefix and not prefix.endswith("/"):
+            prefix += "/"
+    try:
+        archive = tarfile.open(str(source), "r:*")
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        raise PythonRuntimeError(
+            f"cannot open Python runtime archive: {exc}") from exc
+    with archive:
+        regular = {}
+        links = {}
+        for member in archive.getmembers():
+            name = _normalize_archive_name(member.name)
+            if name is None:
+                continue
+            if member.isdir():
+                continue
+            if prefix:
+                if not name.startswith(prefix):
+                    continue
+                name = name[len(prefix):]
+                if not name:
+                    continue
+            if member.isreg():
+                if name in regular or name in links:
+                    raise PythonRuntimeError(
+                        "duplicate archive member: " + name)
+                regular[name] = member
+            elif member.issym():
+                linkname = member.linkname.replace("\\", "/")
+                if linkname.startswith("/"):
+                    raise PythonRuntimeError(
+                        "absolute symlink rejected in Python runtime archive")
+                joined = posixpath.join(
+                    posixpath.dirname(member.name.replace("\\", "/")),
+                    linkname)
+                try:
+                    target = _normalize_archive_name(joined)
+                except PythonRuntimeError as exc:
+                    raise PythonRuntimeError(
+                        "unsafe symlink target in Python runtime archive: "
+                        + name) from exc
+                if target is None:
+                    raise PythonRuntimeError(
+                        "invalid symlink target in Python runtime archive")
+                if prefix:
+                    if not target.startswith(prefix):
+                        raise PythonRuntimeError(
+                            "symlink escapes Python runtime prefix: " + name)
+                    target = target[len(prefix):]
+                links[name] = target
+            elif member.islnk():
+                target = _normalize_archive_name(member.linkname)
+                if target is None:
+                    raise PythonRuntimeError(
+                        "invalid hardlink target in Python runtime archive")
+                if prefix:
+                    if not target.startswith(prefix):
+                        raise PythonRuntimeError(
+                            "hardlink escapes Python runtime prefix: " + name)
+                    target = target[len(prefix):]
+                links[name] = target
+            else:
+                raise PythonRuntimeError(
+                    "unsupported archive member type: " + name)
+        for rel, member in regular.items():
+            handle = archive.extractfile(member)
+            if handle is None:
+                raise PythonRuntimeError(
+                    "cannot read archive member: " + rel)
+            target_path = destination / rel
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            with handle, target_path.open("wb") as out:
+                while True:
+                    chunk = handle.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+        for rel, target in links.items():
+            seen = {rel}
+            current = target
+            for _ in range(20):
+                if current in regular:
+                    break
+                if current in links and current not in seen:
+                    seen.add(current)
+                    current = links[current]
+                    continue
+                raise PythonRuntimeError(
+                    "unresolved symlink/hardlink in Python runtime archive: "
+                    + rel)
+            source_path = destination / current
+            target_path = destination / rel
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(str(source_path), str(target_path))
+
+
+def _inspect_runtime_tree(root: Path) -> dict:
+    rel_files = _runtime_tree_rel_files(root)
+    candidates = _runtime_interpreter_candidates(rel_files)
+    if not candidates:
+        raise PythonRuntimeError(
+            "Python runtime layout missing bin/python3 or bin/python "
+            "(or usr/bin/python3)")
+    interpreter_rel = candidates[0]
+    interpreter_info = _inspect_elf_file(
+        root / interpreter_rel, "python runtime " + interpreter_rel)
+    files = []
+    for rel in rel_files:
+        path = root / rel
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            magic = handle.read(4)
+        if magic == b"\x7fELF":
+            _inspect_elf_file(path, "python runtime " + rel)
+        files.append({"rel": rel, "size": size})
+    prefix_rel = "usr" if interpreter_rel.startswith("usr/bin/") else ""
+    loader_rel = None
+    for candidate in (
+            "lib/ld-musl-aarch64.so.1",
+            "usr/lib/ld-musl-aarch64.so.1"):
+        if candidate in rel_files:
+            loader_rel = candidate
+            break
+    uses_loader = bool(loader_rel and interpreter_info.get("has_interp"))
+    return {
+        "interpreter_rel": interpreter_rel,
+        "prefix_rel": prefix_rel,
+        "pythonhome_rel": prefix_rel,
+        "loader_rel": loader_rel,
+        "uses_musl_loader": uses_loader,
+        "interpreter_elf": {
+            "class_bits": 64,
+            "byte_order": "little",
+            "e_machine": interpreter_info["e_machine"],
+            "has_interp": interpreter_info.get("has_interp", False),
+        },
+        "files": files,
+        "file_count": len(files),
+        "total_bytes": sum(item["size"] for item in files),
+    }
+
+
+@contextlib.contextmanager
+def _materialized_python_runtime(source: Path,
+                                 expected_sha256: str | None = None,
+                                 archive_prefix: str = "",
+                                 source_label: str | None = None):
+    source = Path(source)
+    label = source_label or str(source)
+    expected = None
+    if expected_sha256 is not None:
+        if not isinstance(expected_sha256, str) or not \
+                PYTHON_RUNTIME_HEX64_RE.match(expected_sha256):
+            raise PythonRuntimeError(
+                "--python-runtime-sha256 must be 64 hex digits")
+        expected = expected_sha256.lower()
+    if not source.exists():
+        raise PythonRuntimeError(
+            f"Python runtime source not found: {label}")
+    if source.is_dir():
+        if expected is not None:
+            raise PythonRuntimeError(
+                "--python-runtime-sha256 is only supported for a single "
+                "archive file, not a directory")
+        source_kind = "directory"
+        source_sha = None
+    elif source.is_file():
+        if not source.name.lower().endswith(PYTHON_RUNTIME_ARCHIVE_SUFFIXES):
+            raise PythonRuntimeError(
+                "unsupported Python runtime archive type; expected one of "
+                + ", ".join(PYTHON_RUNTIME_ARCHIVE_SUFFIXES))
+        source_kind = "archive"
+        source_sha = sha256_file(source)
+        if expected is not None and source_sha != expected:
+            raise PythonRuntimeError(
+                "Python runtime SHA-256 mismatch: "
+                f"expected={expected} actual={source_sha}")
+    else:
+        raise PythonRuntimeError(
+            f"Python runtime source is not a directory or archive: {label}")
+    with tempfile.TemporaryDirectory(prefix="bml-python-runtime-") as temp:
+        base = Path(temp) / "tree"
+        base.mkdir()
+        if source.is_dir():
+            _copy_runtime_directory(source, base)
+        else:
+            _extract_runtime_archive(source, base, archive_prefix=archive_prefix)
+        root = _find_runtime_root(base)
+        info = _inspect_runtime_tree(root)
+        info.update({
+            "source": label,
+            "source_kind": source_kind,
+            "source_sha256": source_sha,
+            "archive_prefix": archive_prefix or None,
+            "materialized_root": root,
+        })
+        yield info
+
+
+def inspect_python_runtime_source(source: Path, expected_sha256: str | None = None,
+                                  archive_prefix: str = "",
+                                  source_label: str | None = None) -> dict:
+    with _materialized_python_runtime(
+            source, expected_sha256=expected_sha256,
+            archive_prefix=archive_prefix,
+            source_label=source_label) as info:
+        return {key: value for key, value in info.items()
+                if key != "materialized_root"}
+
+
+def detect_package_python_runtime(package_path: Path) -> dict | None:
+    """Locate an optional open-source ARM64 Python runtime inside --package."""
+    path = Path(package_path)
+    if not path.is_file():
+        return None
+    try:
+        archive = tarfile.open(str(path), "r:*")
+    except (tarfile.TarError, OSError, EOFError):
+        return None
+    with archive:
+        members = {}
+        for member in archive.getmembers():
+            try:
+                name = _normalize_archive_name(member.name)
+            except PythonRuntimeError:
+                continue
+            if name is None:
+                continue
+            members[name] = member
+        prefix = "runtime/"
+        stripped = {}
+        for name, member in members.items():
+            if name.startswith(prefix):
+                stripped[name[len(prefix):]] = (name, member)
+        candidates = _runtime_interpreter_candidates(list(stripped))
+        if not candidates:
+            return None
+        interpreter_rel = candidates[0]
+        full_name, member = stripped[interpreter_rel]
+        seen = set()
+        while not member.isreg():
+            if len(seen) > 20 or full_name in seen:
+                raise PythonRuntimeError(
+                    "unresolvable embedded Python interpreter link: "
+                    + interpreter_rel)
+            seen.add(full_name)
+            if member.issym():
+                target = _normalize_archive_name(posixpath.join(
+                    posixpath.dirname(full_name),
+                    member.linkname.replace("\\", "/")))
+            elif member.islnk():
+                target = _normalize_archive_name(member.linkname)
+            else:
+                raise PythonRuntimeError(
+                    "embedded Python interpreter is not a regular file: "
+                    + interpreter_rel)
+            if target is None or target not in members:
+                raise PythonRuntimeError(
+                    "embedded Python interpreter link target missing: "
+                    + interpreter_rel)
+            full_name, member = target, members[target]
+        handle = archive.extractfile(member)
+        if handle is None:
+            raise PythonRuntimeError(
+                "cannot read embedded Python interpreter: " + interpreter_rel)
+        with handle:
+            header = handle.read(64)
+        _validate_elf_header_bytes(
+            header, "package runtime " + interpreter_rel)
+        return {
+            "archive_prefix": prefix,
+            "interpreter_rel": interpreter_rel,
+            "package_member": full_name,
+        }
+
+
+def build_python_runtime_wrapper(constants, interpreter_rel: str,
+                                 prefix_rel: str, loader_rel: str | None,
+                                 uses_loader: bool) -> str:
+    runtime_remote = constants.get("python_runtime_dir", PYTHON_RUNTIME_DIR)
+    prefix = runtime_remote + ("/" + prefix_rel if prefix_rel else "")
+    interpreter = runtime_remote + "/" + interpreter_rel
+    lines = [
+        "#!/system/bin/sh",
+        "# Generated by devices/vivo-pad6-pro-sm8850/deploy-from-pc.py.",
+        "# Open-source ARM64 Python 3 runtime wrapper (no downloads, no",
+        "# credentials, no privilege escalation).",
+        "set -eu",
+        f'RUNTIME="{runtime_remote}"',
+        f'PREFIX="{prefix}"',
+        f'PY="{interpreter}"',
+        'export PYTHONHOME="$PREFIX"',
+        "export PYTHONDONTWRITEBYTECODE=1",
+        '_LIBPATH="$PREFIX/lib:$RUNTIME/lib"',
+        'if [ -d "$PREFIX/lib64" ]; then _LIBPATH="$PREFIX/lib64:$_LIBPATH"; fi',
+        'export LD_LIBRARY_PATH="$_LIBPATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"',
+        'if [ -z "${PYTHONPATH:-}" ]; then',
+        '    _PP=""',
+        '    for _p in "$PREFIX"/lib/python3*.zip "$PREFIX"/lib/python3.*/lib-dynload; do',
+        '        [ -e "$_p" ] || continue',
+        '        _PP="${_PP:+$_PP:}$_p"',
+        "    done",
+        '    [ -z "$_PP" ] || export PYTHONPATH="$_PP"',
+        "fi",
+    ]
+    if uses_loader and loader_rel:
+        lines.extend([
+            f'LOADER="{runtime_remote}/{loader_rel}"',
+            'if [ -x "$LOADER" ]; then',
+            '    exec "$LOADER" --library-path "$LD_LIBRARY_PATH" "$PY" "$@"',
+            "fi",
+        ])
+    lines.append('exec "$PY" "$@"')
+    return "\n".join(lines) + "\n"
+
+
+def provision_python_runtime(constants, source: Path,
+                             expected_sha256: str | None,
+                             serial: str | None,
+                             archive_prefix: str = "",
+                             source_label: str | None = None) -> tuple[bool, str]:
+    """Validate, stage and install an open-source ARM64 Python 3 runtime."""
+    runtime_remote = constants.get("python_runtime_dir", PYTHON_RUNTIME_DIR)
+    wrapper_remote = constants.get("python_wrapper", PYTHON_WRAPPER)
+    try:
+        context = _materialized_python_runtime(
+            source, expected_sha256=expected_sha256,
+            archive_prefix=archive_prefix, source_label=source_label)
+        with context as info:
+            root = info["materialized_root"]
+            files = info["files"]
+            interpreter_rel = info["interpreter_rel"]
+            prefix_rel = info["prefix_rel"]
+            loader_rel = info["loader_rel"]
+            uses_loader = info["uses_musl_loader"]
+            wrapper = build_python_runtime_wrapper(
+                constants, interpreter_rel, prefix_rel, loader_rel,
+                uses_loader)
+            stage_dir, message = make_stage_dir(serial)
+            if stage_dir is None:
+                return False, message
+            try:
+                stage_rt = stage_dir + "/runtime"
+                stage_wrapper = stage_dir + "/bin/python"
+                stage_dirs = {stage_rt, stage_dir + "/bin"}
+                target_dirs = {runtime_remote, constants["bin_dir"]}
+                for item in files:
+                    rel = item["rel"]
+                    stage_path = stage_rt + "/" + rel
+                    target_path = runtime_remote + "/" + rel
+                    stage_dirs.add(stage_path.rsplit("/", 1)[0])
+                    target_dirs.add(target_path.rsplit("/", 1)[0])
+                rc, _out, err = adb_shell(
+                    "mkdir -p " + " ".join(sorted(stage_dirs)),
+                    serial=serial, timeout=60, root=False)
+                if rc != 0:
+                    return False, (
+                        "mkdir python runtime staging tree: "
+                        + err.strip()[:160])
+                for item in files:
+                    rel = item["rel"]
+                    rc, _out, err = run_adb(
+                        ["push", str(root / rel), stage_rt + "/" + rel],
+                        serial=serial, timeout=300)
+                    if rc != 0:
+                        return False, (
+                            f"push python runtime {rel}: "
+                            + err.strip()[:160])
+                with tempfile.TemporaryDirectory(prefix="bml-py-wrapper-") as tmp:
+                    local_wrapper = Path(tmp) / "python"
+                    local_wrapper.write_bytes(wrapper.encode("utf-8"))
+                    rc, _out, err = run_adb(
+                        ["push", str(local_wrapper), stage_wrapper],
+                        serial=serial, timeout=60)
+                    if rc != 0:
+                        return False, (
+                            "push python wrapper: " + err.strip()[:160])
+                mkdir_cmd = "mkdir -p " + " ".join(sorted(target_dirs))
+                rc, _out, err = adb_root(
+                    mkdir_cmd, serial=serial, timeout=120)
+                if rc != 0:
+                    return False, (
+                        "mkdir python runtime target: "
+                        + err.strip()[:160])
+                segments = []
+                for item in files:
+                    rel = item["rel"]
+                    segments.append(
+                        f"cp {stage_rt}/{rel} {runtime_remote}/{rel}")
+                segments.append(
+                    f"chmod 0755 {runtime_remote}/{interpreter_rel}")
+                if loader_rel:
+                    segments.append(
+                        f"chmod 0755 {runtime_remote}/{loader_rel}")
+                segments.append(
+                    f"cp {stage_wrapper} {wrapper_remote}")
+                segments.append(f"chmod 0755 {wrapper_remote}")
+                segments.append(f"/system/bin/sh -n {wrapper_remote}")
+                batch = []
+                batch_len = 0
+                for segment in segments:
+                    if batch and batch_len + len(segment) + 4 > 24000:
+                        rc, _out, err = adb_root(
+                            " && ".join(batch), serial=serial, timeout=300)
+                        if rc != 0:
+                            return False, (
+                                "install python runtime: "
+                                + err.strip()[:160])
+                        batch = []
+                        batch_len = 0
+                    batch.append(segment)
+                    batch_len += len(segment) + 4
+                if batch:
+                    rc, _out, err = adb_root(
+                        " && ".join(batch), serial=serial, timeout=300)
+                    if rc != 0:
+                        return False, (
+                            "install python runtime: " + err.strip()[:160])
+            finally:
+                cleanup_stage_dir(stage_dir, serial)
+        rc, out, err = adb_shell(
+            f"{wrapper_remote} --version", serial=serial, timeout=60)
+        combined = (out or "") + (err or "")
+        if rc != 0 or not re.search(r"Python\s+3\.", combined):
+            return False, (
+                "python runtime smoke check failed: "
+                f"rc={rc} output={(combined.strip()[:160] or '<empty>')}")
+        version_line = next(
+            (line.strip() for line in combined.splitlines()
+             if "Python" in line), "Python 3")
+        return True, (
+            f"{len(files)} files -> {runtime_remote}, "
+            f"wrapper={wrapper_remote}, smoke={version_line}")
+    except (PythonRuntimeError, OSError, ValueError, tarfile.TarError) as exc:
+        return False, str(exc)
+
+
+def python_runtime_usage_hint() -> str:
+    """Return an actionable, privacy-free open-source runtime acquisition hint."""
+    return (
+        "Use an open-source ARM64 Python 3 build such as "
+        "python-build-standalone (aarch64 musl/static) or an Alpine aarch64 "
+        "Python 3 package, verify its SHA-256 locally, and pass it with "
+        "--python-runtime <dir|tar.gz|tar.xz|tar> "
+        "[--python-runtime-sha256 <64-hex>].")
+
+
 def device_constants(profile):
     if profile is None:
         profile_state_root = "/data/adb/baremetal-linux"
@@ -230,6 +860,10 @@ def device_constants(profile):
         "bin_dir": BIN_DIR,
         "bml_boot": BML_BOOT,
         "local_runtime": LOCAL_RUNTIME,
+        "python_runtime_dir": PYTHON_RUNTIME_DIR,
+        "python_wrapper": PYTHON_WRAPPER,
+        "m3_metadata_dir": M3_METADATA_DIR,
+        "m3_carrier": M3_CARRIER_PATH,
         "rootfs_target": ROOTFS_TARGET,
         "device_python_candidates": list(DEVICE_PYTHON_CANDIDATES),
         "device_profile": DEVICE_PROFILE_REMOTE,
@@ -330,9 +964,23 @@ def build_bml_boot_script(constants=None) -> str:
         f'SYS_PY="{sys_py}"\n'
         f'LOCAL_RUNTIME="{local_runtime}"\n'
         "MODE_PROVISION=0\n"
+        "MODE_STAGE_ONLY=0\n"
+        "PREPARE_REPORT_ARG=\"\"\n"
+        "EXPECT_REPORT=0\n"
         'for arg in "$@"; do\n'
+        '    if [ "$EXPECT_REPORT" = "1" ]; then\n'
+        '        PREPARE_REPORT_ARG="$arg"\n'
+        "        EXPECT_REPORT=0\n"
+        "        continue\n"
+        "    fi\n"
         '    if [ "$arg" = "--provision-carrier" ]; then\n'
         "        MODE_PROVISION=1\n"
+        "    fi\n"
+        '    if [ "$arg" = "--stage-only" ]; then\n'
+        "        MODE_STAGE_ONLY=1\n"
+        "    fi\n"
+        '    if [ "$arg" = "--prepare-report" ]; then\n'
+        "        EXPECT_REPORT=1\n"
         "    fi\n"
         "done\n"
         'if [ "$MODE_PROVISION" = "1" ]; then\n'
@@ -344,6 +992,11 @@ def build_bml_boot_script(constants=None) -> str:
         '    echo "bml-boot: install the device-built runtime executable '
         '(chmod 0755) and retry" >&2\n'
         "    exit 3\n"
+        "fi\n"
+        'if [ "$MODE_STAGE_ONLY" = "1" ] && [ -x "$LOCAL_RUNTIME" ]; then\n'
+        '    if [ -z "$PREPARE_REPORT_ARG" ] || [ ! -f "$PREPARE_REPORT_ARG" ]; then\n'
+        '        exec "$LOCAL_RUNTIME" --stage-only\n'
+        "    fi\n"
         "fi\n"
         'if [ -x "$DEV_PY" ]; then\n'
         '    PY="$DEV_PY"\n'
@@ -371,7 +1024,13 @@ def build_bml_boot_script(constants=None) -> str:
 
 
 def build_deploy_plan(profile, package: Path | None, skip_blobs: bool,
-                      dry_run: bool, rootfs: Path | None = None) -> dict:
+                      dry_run: bool, rootfs: Path | None = None,
+                      python_runtime: Path | None = None,
+                      python_runtime_sha256: str | None = None,
+                      init_m3: bool = False,
+                      m3_carrier_file: Path | None = None,
+                      m3_image_size: int = DEFAULT_M3_IMAGE_SIZE,
+                      m3_out_dir: Path | None = None) -> dict:
     constants = device_constants(profile)
     controller_entries = controller_source_files()
     missing_local = [str(path) for path, _rel in controller_entries
@@ -387,21 +1046,106 @@ def build_deploy_plan(profile, package: Path | None, skip_blobs: bool,
     if missing_runtime:
         raise FileNotFoundError(
             "missing local runtime files: " + ", ".join(missing_runtime))
+    python_runtime_plan = {"enabled": False}
+    if python_runtime is not None:
+        runtime_info = inspect_python_runtime_source(
+            python_runtime, expected_sha256=python_runtime_sha256)
+        wrapper = build_python_runtime_wrapper(
+            constants, runtime_info["interpreter_rel"],
+            runtime_info["prefix_rel"], runtime_info["loader_rel"],
+            runtime_info["uses_musl_loader"])
+        python_runtime_plan = {
+            "enabled": True,
+            "source_kind": runtime_info["source_kind"],
+            "source": runtime_info["source"],
+            "source_sha256": runtime_info["source_sha256"],
+            "expected_sha256": (python_runtime_sha256.lower()
+                                if python_runtime_sha256 else None),
+            "interpreter_rel": runtime_info["interpreter_rel"],
+            "interpreter_remote": (
+                PYTHON_RUNTIME_DIR + "/"
+                + runtime_info["interpreter_rel"]),
+            "prefix_rel": runtime_info["prefix_rel"],
+            "loader_rel": runtime_info["loader_rel"],
+            "uses_musl_loader": runtime_info["uses_musl_loader"],
+            "runtime_remote_dir": PYTHON_RUNTIME_DIR,
+            "wrapper_remote": constants["python_wrapper"],
+            "wrapper_script": wrapper,
+            "smoke_test": constants["python_wrapper"] + " --version",
+            "file_count": runtime_info["file_count"],
+            "total_bytes": runtime_info["total_bytes"],
+            "files": runtime_info["files"],
+        }
+    package_runtime_plan = None
+    if python_runtime is None and package is not None:
+        package_runtime = detect_package_python_runtime(package)
+        if package_runtime is not None:
+            package_runtime_plan = {
+                "enabled": True,
+                "source": str(package),
+                "archive_prefix": package_runtime["archive_prefix"],
+                "interpreter_rel": package_runtime["interpreter_rel"],
+                "package_member": package_runtime["package_member"],
+                "runtime_remote_dir": PYTHON_RUNTIME_DIR,
+                "wrapper_remote": constants["python_wrapper"],
+            }
+            python_runtime_plan = package_runtime_plan
+    if init_m3:
+        if dry_run:
+            m3_plan = plan_m3_metadata(
+                m3_image_size, m3_carrier_file, m3_out_dir)
+        else:
+            if m3_carrier_file is not None:
+                raise ValueError(
+                    "--m3-carrier-file is local host simulation only and "
+                    "cannot be used for formal M3 installation; use "
+                    "--dry-run for offline planning or omit it to run the "
+                    "read-only on-device --device probe")
+            image_size = _require_formal_m3_image_size(m3_image_size)
+            m3_plan = {
+                "enabled": True,
+                "mode": "device-readonly",
+                "image_size": image_size,
+                "carrier": _m3_carrier_path(),
+                "carrier_file": None,
+                "out_dir": (str(Path(m3_out_dir).resolve())
+                            if m3_out_dir else None),
+                "remote_dir": M3_METADATA_DIR,
+                "files": {
+                    name: {
+                        "remote": M3_METADATA_DIR + "/" + name,
+                    }
+                    for name in M3_METADATA_FILES
+                },
+            }
+    else:
+        m3_plan = {"enabled": False}
     steps = [
         "verify_adb_and_device_invariants",
         ("extract_readonly_device_blobs" if not skip_blobs
          else "skip_blob_extraction"),
         "deploy_controller_tree",
         "deploy_local_nopc_runtime",
+    ]
+    if python_runtime is not None:
+        steps.append("provision_python_runtime")
+    steps.extend([
         "generate_and_install_bml_boot",
         "install_and_syntax_check_boot_linux_sh",
-    ]
+    ])
     if rootfs is not None:
         steps.append("install_kde_rootfs_image")
     if package is not None:
         steps.extend([
             "push_and_verify_release_package",
             "check_device_python_runtime_and_complete_local_backend",
+        ])
+        if package_runtime_plan is not None:
+            steps.append("provision_embedded_package_python_runtime")
+    if init_m3:
+        steps.append("initialize_and_install_m3_metadata")
+    if package is not None:
+        steps.extend([
             "provision_carrier",
             "run_four_gate_stage_only",
         ])
@@ -439,6 +1183,8 @@ def build_deploy_plan(profile, package: Path | None, skip_blobs: bool,
         "bml_boot_script": build_bml_boot_script(constants),
         "device_python_candidates": constants["device_python_candidates"],
         "local_runtime": constants["local_runtime"],
+        "python_runtime": python_runtime_plan,
+        "m3_metadata": m3_plan,
         "device_profile_path": constants["device_profile"],
         "rootfs": str(rootfs) if rootfs else None,
         "rootfs_sha256": (sha256_file(rootfs)
@@ -769,6 +1515,7 @@ def runtime_error_message(status: dict) -> str:
         lines.append(
             f"  ACTION: install Python 3 at {DEVICE_PYTHON_CANDIDATES[0]} "
             f"(or {DEVICE_PYTHON_CANDIDATES[1]}) and rerun.")
+        lines.append("  HINT: " + python_runtime_usage_hint())
     if not status.get("local_runtime"):
         path = status.get("local_runtime_path", LOCAL_RUNTIME)
         lines.append(
@@ -777,6 +1524,488 @@ def runtime_error_message(status: dict) -> str:
             f"  ACTION: reinstall the complete runtime tree so the deployer "
             f"installs vivo-nopc-boot at {path} (chmod 0755) and rerun.")
     return "\n".join(lines)
+
+
+_M3_TOOL_MODULE = None
+
+
+def load_m3_tool():
+    """Import tools/m3_init/init_m3_storage.py once as a module."""
+    global _M3_TOOL_MODULE
+    if _M3_TOOL_MODULE is not None:
+        return _M3_TOOL_MODULE
+    tool_path = REPO_ROOT / "tools" / "m3_init" / "init_m3_storage.py"
+    if not tool_path.is_file():
+        raise RuntimeError(f"missing M3 initializer: {tool_path}")
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    spec = importlib.util.spec_from_file_location(
+        "bml_init_m3_storage_tool", str(tool_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load M3 initializer module")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _M3_TOOL_MODULE = module
+    return module
+
+
+def _m3_canonical_bytes(doc: dict) -> bytes:
+    return (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _validate_m3_image_size(image_size: int) -> int:
+    if not isinstance(image_size, int) or isinstance(image_size, bool):
+        raise ValueError("--m3-image-size must be a positive integer")
+    if image_size <= 0 or image_size % 4096:
+        raise ValueError("--m3-image-size must be positive and 4 KiB aligned")
+    if image_size <= 2 * 1024 * 1024:
+        raise ValueError("--m3-image-size must be larger than two guard MiB")
+    return image_size
+
+
+def _storage_m3_image_size() -> int:
+    module = load_m3_tool()
+    storage = getattr(module, "storage", None)
+    return int(getattr(storage, "M3_IMAGE_SIZE", DEFAULT_M3_IMAGE_SIZE))
+
+
+def _require_formal_m3_image_size(image_size: int) -> int:
+    """Formal M3 installs are locked to storage.M3_IMAGE_SIZE (16 GiB)."""
+    image_size = _validate_m3_image_size(image_size)
+    expected = _storage_m3_image_size()
+    if image_size != expected:
+        raise ValueError(
+            "--m3-image-size must equal storage.M3_IMAGE_SIZE "
+            f"({expected}) for formal M3 deployment; got {image_size}")
+    return image_size
+
+
+def _m3_carrier_path() -> str:
+    module = load_m3_tool()
+    storage = getattr(module, "storage", None)
+    return getattr(storage, "M3_CARRIER", M3_CARRIER_PATH)
+
+
+def _m3_summary_from_result(result: dict, mode: str,
+                            image_size: int, out_dir: Path | None,
+                            carrier_file: Path | None) -> dict:
+    files = {}
+    for name in M3_METADATA_FILES:
+        doc = {
+            "manifest.json": result["manifest"],
+            "bounded-view.json": result["bounded_view"],
+            "m3-verify.json": result["expected"],
+        }[name]
+        raw = _m3_canonical_bytes(doc)
+        files[name] = {
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "bytes": len(raw),
+            "local": (str((out_dir / name).resolve())
+                      if out_dir is not None else name),
+            "remote": M3_METADATA_DIR + "/" + name,
+        }
+    return {
+        "enabled": True,
+        "mode": mode,
+        "image_size": image_size,
+        "carrier": _m3_carrier_path(),
+        "carrier_file": str(carrier_file) if carrier_file else None,
+        "out_dir": str(out_dir.resolve()) if out_dir is not None else None,
+        "remote_dir": M3_METADATA_DIR,
+        "files": files,
+        "validation": result.get("validation"),
+        "manifest": result.get("manifest"),
+        "bounded_view": result.get("bounded_view"),
+        "expected": result.get("expected"),
+    }
+
+
+def plan_m3_metadata(image_size: int, carrier_file: Path | None = None,
+                     out_dir: Path | None = None) -> dict:
+    """Validate and describe the three M3 metadata files without writing."""
+    image_size = _validate_m3_image_size(image_size)
+    module = load_m3_tool()
+    carrier = _m3_carrier_path()
+    if carrier_file is not None:
+        carrier_file = Path(carrier_file).resolve()
+        if not carrier_file.is_file():
+            raise ValueError(f"M3 carrier file not found: {carrier_file}")
+        mode = "local-carrier"
+    else:
+        mode = "local-simulated"
+    plan_dir = (Path(out_dir).resolve() if out_dir is not None
+                else Path(tempfile.gettempdir()) / "bml-m3-plan")
+    try:
+        if carrier_file is not None:
+            result = module.generate_metadata(
+                plan_dir, dry_run=True, carrier=carrier,
+                image_size=image_size, carrier_file=str(carrier_file))
+        else:
+            result = module.generate_metadata(
+                plan_dir, dry_run=True, carrier=carrier,
+                image_size=image_size)
+    except Exception as exc:  # storage.StorageError / ValueError / OSError
+        raise ValueError(f"M3 metadata validation failed: {exc}") from exc
+    summary = _m3_summary_from_result(
+        result, "dry-run-" + mode, image_size,
+        Path(out_dir).resolve() if out_dir is not None else None,
+        carrier_file)
+    summary["planned_output_dir"] = str(plan_dir)
+    return summary
+
+
+def _validate_m3_documents(manifest: dict, bounded_view: dict,
+                           expected: dict, image_size: int,
+                           formal: bool = False) -> dict:
+    module = load_m3_tool()
+    storage = module.storage
+    if not isinstance(manifest, dict) or not isinstance(bounded_view, dict) \
+            or not isinstance(expected, dict):
+        raise ValueError("M3 metadata JSON document is not an object")
+    if formal:
+        required_size = int(getattr(storage, "M3_IMAGE_SIZE", 16 * 1024 ** 3))
+        if image_size != required_size:
+            raise ValueError(
+                f"formal M3 deployment requires image_size={required_size}; "
+                f"got {image_size}")
+        if manifest.get("metadata_source") != "device-readonly":
+            raise ValueError(
+                "formal M3 installation requires metadata_source="
+                "'device-readonly'; got "
+                f"{manifest.get('metadata_source')!r}")
+        dev_id = manifest.get("device_identity")
+        if not isinstance(dev_id, dict) or not dev_id:
+            raise ValueError(
+                "formal M3 installation requires non-empty device_identity")
+        if dev_id.get("inode") != manifest.get("inode"):
+            raise ValueError(
+                "formal M3 device_identity.inode does not match manifest inode")
+        if bounded_view.get("metadata_source") not in (None, "device-readonly"):
+            raise ValueError(
+                "formal M3 bounded-view has non-device metadata_source")
+        nested_view = bounded_view.get("view")
+        if isinstance(nested_view, dict) and nested_view.get("metadata_source") not in (
+                None, "device-readonly"):
+            raise ValueError(
+                "formal M3 bounded-view nested view has non-device metadata_source")
+        if expected.get("metadata_source") not in (None, "device-readonly"):
+            raise ValueError(
+                "formal M3 expected has non-device metadata_source")
+    carrier = _m3_carrier_path()
+    if manifest.get("pinned") is not True:
+        raise ValueError("M3 manifest is not pinned")
+    if manifest.get("file") != carrier:
+        raise ValueError("M3 manifest carrier path mismatch")
+    if manifest.get("image_size") != image_size:
+        raise ValueError("M3 manifest image_size mismatch")
+    extents = manifest.get("extents")
+    partition_size = manifest.get("partition_size")
+    if not isinstance(partition_size, int) or partition_size <= 0:
+        raise ValueError("M3 manifest partition_size invalid")
+    storage.validate_extents(extents, image_size, partition_size)
+    start = manifest.get("partition_start_sector")
+    if not isinstance(start, int) or start < 0:
+        raise ValueError("M3 manifest partition_start_sector invalid")
+    inode = manifest.get("inode")
+    if not isinstance(inode, int) or inode < 0:
+        raise ValueError("M3 manifest inode invalid")
+    guard_bytes = int(getattr(storage, "M3_GUARD_BYTES", 1024 ** 2))
+    view = bounded_view.get("view")
+    if bounded_view.get("parent_bytes") != image_size:
+        raise ValueError("M3 bounded-view parent_bytes mismatch")
+    if bounded_view.get("prefix_guard_bytes") != guard_bytes \
+            or bounded_view.get("suffix_guard_bytes") != guard_bytes:
+        raise ValueError("M3 bounded-view guard size mismatch")
+    if not isinstance(view, dict) or view.get("image_size") != (
+            image_size - 2 * guard_bytes):
+        raise ValueError("M3 bounded-view geometry mismatch")
+    if view.get("extents") != extents or view.get("file") != carrier:
+        raise ValueError("M3 bounded-view does not match manifest")
+    if view.get("partition_size") != partition_size \
+            or view.get("partition_start_sector") != start \
+            or view.get("inode") != inode:
+        raise ValueError("M3 bounded-view identity mismatch")
+    if expected.get("event") != "M3_METADATA_READY":
+        raise ValueError("M3 expected event mismatch")
+    for key in ("prefix_sha256", "suffix_sha256", "test_sha256"):
+        value = expected.get(key)
+        if not isinstance(value, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", value):
+            raise ValueError("M3 expected digest invalid: " + key)
+    if not isinstance(expected.get("test_bytes"), int) \
+            or expected["test_bytes"] <= 0:
+        raise ValueError("M3 expected test_bytes invalid")
+    return {
+        "ok": True,
+        "extent_count": len(extents),
+        "prefix_sha256": expected["prefix_sha256"],
+        "suffix_sha256": expected["suffix_sha256"],
+    }
+
+
+def _read_local_m3_documents(directory: Path) -> dict:
+    docs = {}
+    for name in M3_METADATA_FILES:
+        path = directory / name
+        if not path.is_file():
+            raise ValueError(f"missing generated M3 metadata file: {name}")
+        try:
+            docs[name] = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"invalid M3 metadata JSON {name}: {exc}") from exc
+    return docs
+
+
+def _generate_m3_local(carrier_file: Path, image_size: int,
+                       output_dir: Path) -> dict:
+    image_size = _validate_m3_image_size(image_size)
+    module = load_m3_tool()
+    try:
+        result = module.generate_metadata(
+            output_dir, dry_run=False, carrier=_m3_carrier_path(),
+            image_size=image_size, carrier_file=str(carrier_file))
+    except Exception as exc:
+        raise ValueError(f"M3 metadata generation failed: {exc}") from exc
+    docs = _read_local_m3_documents(output_dir)
+    _validate_m3_documents(
+        docs["manifest.json"], docs["bounded-view.json"],
+        docs["m3-verify.json"], image_size)
+    return result
+
+
+def _device_python_path(serial: str | None) -> str | None:
+    for path in DEVICE_PYTHON_CANDIDATES:
+        rc, out, _err = adb_shell(
+            f"test -x {path} && echo 1 || echo 0",
+            serial=serial, timeout=15)
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        if rc == 0 and (not lines or lines[-1] not in ("0", "no", "false")):
+            return path
+    return None
+
+
+def _generate_m3_from_device(constants, image_size: int, output_dir: Path,
+                             serial: str | None) -> dict:
+    """Run init_m3_storage.py --device read-only on the device and pull JSON."""
+    image_size = _validate_m3_image_size(image_size)
+    python = _device_python_path(serial)
+    if python is None:
+        raise ValueError(
+            "M3 device probe requires executable device Python 3; pass "
+            "--python-runtime <path> or --m3-carrier-file <local-file>")
+    m3_tool = REPO_ROOT / "tools" / "m3_init" / "init_m3_storage.py"
+    storage_tool = RUNTIME_DIR / "storage.py"
+    if not m3_tool.is_file() or not storage_tool.is_file():
+        raise ValueError("local M3 initializer sources are missing")
+    stage_dir, message = make_stage_dir(serial)
+    if stage_dir is None:
+        raise ValueError(message)
+    try:
+        stage_repo = stage_dir + "/repo"
+        stage_script = stage_repo + "/tools/m3_init/init_m3_storage.py"
+        stage_storage = (stage_repo + "/devices/vivo-pad6-pro-sm8850/"
+                         "runtime/storage.py")
+        stage_out = stage_dir + "/m3-out"
+        rc, _out, err = adb_shell(
+            "mkdir -p " + " ".join(sorted({
+                stage_repo + "/tools/m3_init",
+                stage_repo + "/devices/vivo-pad6-pro-sm8850/runtime",
+                stage_out})),
+            serial=serial, timeout=60, root=False)
+        if rc != 0:
+            raise ValueError(
+                "mkdir M3 staging tree: " + err.strip()[:160])
+        for local_path, remote_path in (
+                (m3_tool, stage_script), (storage_tool, stage_storage)):
+            rc, _out, err = run_adb(
+                ["push", str(local_path), remote_path],
+                serial=serial, timeout=120)
+            if rc != 0:
+                raise ValueError(
+                    f"push {local_path.name}: " + err.strip()[:160])
+        carrier = _m3_carrier_path()
+        cmd = (
+            f"{python} -B {stage_script} --device "
+            f"--output-dir {stage_out} --image-size {image_size} "
+            f"--carrier {carrier}"
+        )
+        rc, out, err = adb_shell(cmd, serial=serial, timeout=300)
+        if rc != 0:
+            raise ValueError(
+                "device M3 --device probe failed: "
+                + ((out or err).strip()[:300] or f"rc={rc}"))
+        remote_summary = None
+        try:
+            remote_summary = json.loads((out or "").strip())
+        except ValueError as exc:
+            raise ValueError(
+                "device M3 probe did not return valid JSON summary") from exc
+        if not isinstance(remote_summary, dict):
+            raise ValueError("device M3 probe summary must be a JSON object")
+        if remote_summary.get("ok") is not True:
+            raise ValueError("device M3 summary is not ok")
+        for field in ("metadata_source", "mode"):
+            val = remote_summary.get(field)
+            if val not in (None, "device-readonly"):
+                raise ValueError(
+                    f"device M3 probe returned non-device {field}: {val!r}")
+        contents = {}
+        for name in M3_METADATA_FILES:
+            rc, text, err = adb_shell(
+                f"cat {stage_out}/{name}", serial=serial, timeout=60)
+            if rc != 0:
+                raise ValueError(
+                    f"read generated {name}: "
+                    + (err or text).strip()[:160])
+            try:
+                doc = json.loads(text)
+            except ValueError as exc:
+                raise ValueError(
+                    f"device generated {name} is not valid JSON") from exc
+            contents[name] = (doc, text.encode("utf-8"))
+        validation = _validate_m3_documents(
+            contents["manifest.json"][0],
+            contents["bounded-view.json"][0],
+            contents["m3-verify.json"][0], image_size, formal=True)
+        remote_validation = remote_summary.get("validation") or {}
+        if not isinstance(remote_validation, dict) \
+                or remote_validation.get("ok") is not True:
+            raise ValueError("device M3 storage validation is not ok")
+        if remote_validation.get("prefix_sha256") != \
+                contents["m3-verify.json"][0].get("prefix_sha256") or \
+                remote_validation.get("suffix_sha256") != \
+                contents["m3-verify.json"][0].get("suffix_sha256"):
+            raise ValueError(
+                "device M3 storage validation digest mismatch")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        for name in M3_METADATA_FILES:
+            (output_dir / name).write_bytes(contents[name][1])
+        return {
+            "ok": True,
+            "mode": "device-readonly",
+            "validation": validation,
+        }
+    finally:
+        cleanup_stage_dir(stage_dir, serial)
+
+
+def install_m3_metadata(constants, source_dir: Path,
+                        serial: str | None) -> tuple[bool, str]:
+    """Stage and install the three M3 metadata files with SHA-256 checks."""
+    source_dir = Path(source_dir)
+    local_files = {}
+    for name in M3_METADATA_FILES:
+        path = source_dir / name
+        if not path.is_file():
+            return False, f"missing local M3 metadata file: {name}"
+        local_files[name] = (path, sha256_file(path))
+    target_dir = constants.get("m3_metadata_dir", M3_METADATA_DIR)
+    stage_dir, message = make_stage_dir(serial)
+    if stage_dir is None:
+        return False, message
+    try:
+        stage_m3 = stage_dir + "/m3"
+        rc, _out, err = adb_shell(
+            f"mkdir -p {stage_m3}", serial=serial, timeout=30, root=False)
+        if rc != 0:
+            return False, (
+                "mkdir M3 staging: " + err.strip()[:160])
+        for name, (path, _digest) in local_files.items():
+            rc, _out, err = run_adb(
+                ["push", str(path), stage_m3 + "/" + name],
+                serial=serial, timeout=120)
+            if rc != 0:
+                return False, (
+                    f"push M3 {name}: " + err.strip()[:160])
+        targets = [target_dir + "/" + name for name in M3_METADATA_FILES]
+        segments = [f"mkdir -p {target_dir}"]
+        for name in M3_METADATA_FILES:
+            segments.append(
+                f"cp {stage_m3}/{name} {target_dir}/{name}")
+        segments.append("chmod 0644 " + " ".join(targets))
+        for target in targets:
+            segments.append(f"sha256sum {target}")
+        rc, out, err = adb_root(
+            " && ".join(segments), serial=serial, timeout=180)
+        if rc != 0:
+            return False, (
+                "install M3 metadata: " + (err or out).strip()[:200])
+        hashes = re.findall(r"(?i)\b([0-9a-f]{64})\b", out or "")
+        if len(hashes) < len(M3_METADATA_FILES):
+            return False, "M3 metadata SHA-256 verification output missing"
+        for index, name in enumerate(M3_METADATA_FILES):
+            expected = local_files[name][1]
+            remote = hashes[index].lower()
+            if remote != expected:
+                return False, (
+                    f"M3 metadata SHA-256 mismatch for {name}: "
+                    f"local={expected} remote={remote}")
+        return True, (
+            f"{len(M3_METADATA_FILES)} metadata files installed to "
+            f"{target_dir} (SHA-256 verified)")
+    finally:
+        cleanup_stage_dir(stage_dir, serial)
+
+
+def provision_m3_metadata(constants, image_size: int,
+                          carrier_file: Path | None,
+                          out_dir: Path | None,
+                          serial: str | None) -> tuple[bool, str, dict | None]:
+    if carrier_file is not None:
+        return False, (
+            "--m3-carrier-file is local host simulation only and cannot be "
+            "used for formal M3 installation; use --dry-run for offline "
+            "planning or omit it to run the read-only on-device --device probe"
+        ), None
+    required_size = int(
+        getattr(load_m3_tool().storage, "M3_IMAGE_SIZE", 16 * 1024 ** 3))
+    image_size = _validate_m3_image_size(image_size)
+    if image_size != required_size:
+        return False, (
+            f"--m3-image-size must equal storage.M3_IMAGE_SIZE "
+            f"({required_size}) for formal M3 deployment; got {image_size}"
+        ), None
+    temp_ctx = None
+    if out_dir is None:
+        temp_ctx = tempfile.TemporaryDirectory(prefix="bml-m3-")
+        local_dir = Path(temp_ctx.name) / "metadata"
+    else:
+        local_dir = Path(out_dir).resolve()
+    try:
+        local_dir.mkdir(parents=True, exist_ok=True)
+        result = _generate_m3_from_device(
+            constants, image_size, local_dir, serial)
+        mode = "device-readonly"
+        docs = _read_local_m3_documents(local_dir)
+        validation = _validate_m3_documents(
+            docs["manifest.json"], docs["bounded-view.json"],
+            docs["m3-verify.json"], image_size, formal=True)
+        if isinstance(result, dict) and result.get("validation"):
+            validation = result["validation"]
+        ok, message = install_m3_metadata(constants, local_dir, serial)
+        summary = {
+            "mode": mode,
+            "image_size": image_size,
+            "remote_dir": constants.get(
+                "m3_metadata_dir", M3_METADATA_DIR),
+            "local_dir": str(local_dir),
+            "files": {
+                name: {
+                    "sha256": sha256_file(local_dir / name),
+                    "bytes": (local_dir / name).stat().st_size,
+                    "remote": (constants.get(
+                        "m3_metadata_dir", M3_METADATA_DIR) + "/" + name),
+                }
+                for name in M3_METADATA_FILES
+            },
+            "validation": validation,
+        }
+        return ok, message, summary
+    except (OSError, ValueError, RuntimeError) as exc:
+        return False, str(exc), None
+    finally:
+        if temp_ctx is not None:
+            temp_ctx.cleanup()
 
 
 def execute_deploy(args: argparse.Namespace) -> int:
@@ -789,10 +2018,43 @@ def execute_deploy(args: argparse.Namespace) -> int:
     if rootfs is not None and not rootfs.is_file():
         print(f"ERROR: rootfs image not found: {rootfs}", file=sys.stderr)
         return 2
+    python_runtime = (
+        Path(args.python_runtime).resolve()
+        if getattr(args, "python_runtime", None) else None)
+    if python_runtime is not None and not python_runtime.exists():
+        print(f"ERROR: python runtime not found: {python_runtime}",
+              file=sys.stderr)
+        return 2
+    python_runtime_sha256 = getattr(args, "python_runtime_sha256", None)
+    if python_runtime_sha256 is not None:
+        if python_runtime is None:
+            print("ERROR: --python-runtime-sha256 requires --python-runtime",
+                  file=sys.stderr)
+            return 2
+        if not PYTHON_RUNTIME_HEX64_RE.match(python_runtime_sha256):
+            print("ERROR: --python-runtime-sha256 must be 64 hex digits",
+                  file=sys.stderr)
+            return 2
+    init_m3 = bool(getattr(args, "init_m3", False))
+    m3_carrier_file = (
+        Path(args.m3_carrier_file).resolve()
+        if getattr(args, "m3_carrier_file", None) else None)
+    if m3_carrier_file is not None and not m3_carrier_file.is_file():
+        print(f"ERROR: M3 carrier file not found: {m3_carrier_file}",
+              file=sys.stderr)
+        return 2
+    m3_image_size = getattr(args, "m3_image_size", DEFAULT_M3_IMAGE_SIZE)
+    m3_out_dir = (
+        Path(args.m3_out_dir).resolve()
+        if getattr(args, "m3_out_dir", None) else None)
     try:
         constants = device_constants(profile)
         plan = build_deploy_plan(
-            profile, package, args.skip_blobs, args.dry_run, rootfs=rootfs)
+            profile, package, args.skip_blobs, args.dry_run, rootfs=rootfs,
+            python_runtime=python_runtime,
+            python_runtime_sha256=python_runtime_sha256,
+            init_m3=init_m3, m3_carrier_file=m3_carrier_file,
+            m3_image_size=m3_image_size, m3_out_dir=m3_out_dir)
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"ERROR: cannot build deploy plan: {exc}", file=sys.stderr)
         return 2
@@ -854,6 +2116,18 @@ def execute_deploy(args: argparse.Namespace) -> int:
         return 1
     print(f"      DONE: {message} installed (staged + chmod 0755 + sh -n).")
 
+    if python_runtime is not None:
+        print("[4b/9] Validating and provisioning open-source ARM64 Python 3 "
+              f"runtime from {python_runtime.name} ...")
+        ok, message = provision_python_runtime(
+            constants, python_runtime, python_runtime_sha256, args.serial)
+        if not ok:
+            print(f"ERROR: Python runtime provisioning failed: {message}",
+                  file=sys.stderr)
+            print("        " + python_runtime_usage_hint(), file=sys.stderr)
+            return 1
+        print(f"      DONE: {message}")
+
     print("[5/9] Generating and installing bml-boot wrapper...")
     ok, message = install_bml_boot(constants, args.serial)
     if not ok:
@@ -884,6 +2158,18 @@ def execute_deploy(args: argparse.Namespace) -> int:
     if package is None:
         print("[8/9] No --package supplied; skipping package push, carrier "
               "provisioning and four-gate stage-only check.")
+        if init_m3:
+            print("[M3] Initializing and installing M3 persistent-storage "
+                  "metadata ...")
+            ok, message, summary = provision_m3_metadata(
+                constants, m3_image_size, m3_carrier_file, m3_out_dir,
+                args.serial)
+            if not ok:
+                print(f"ERROR: M3 metadata initialization failed: {message}",
+                      file=sys.stderr)
+                return 1
+            print(f"      DONE: {message} "
+                  f"(mode={(summary or {}).get('mode', 'unknown')})")
         print("[9/9] Re-run with --package <release.tar> once your device "
               "runtime is ready to provision and validate.")
         print("\nStaging complete. Unplug USB and run /sdcard/boot-linux.sh "
@@ -928,11 +2214,46 @@ def execute_deploy(args: argparse.Namespace) -> int:
     print("      DONE: package SHA-256 verified.")
 
     runtime = device_runtime_status(args.serial)
+    if (not runtime["python"] and python_runtime is None):
+        package_runtime = None
+        try:
+            package_runtime = detect_package_python_runtime(package)
+        except (PythonRuntimeError, OSError, ValueError) as exc:
+            print(f"ERROR: embedded Python runtime invalid: {exc}",
+                  file=sys.stderr)
+            return 1
+        if package_runtime is not None:
+            print("[8b/9] Installing embedded open-source ARM64 Python 3 "
+                  "runtime from package ...")
+            ok, message = provision_python_runtime(
+                constants, package, None, args.serial,
+                archive_prefix=package_runtime["archive_prefix"],
+                source_label=(package.name + ":"
+                              + package_runtime["package_member"]))
+            if not ok:
+                print(f"ERROR: embedded Python runtime provisioning failed: "
+                      f"{message}", file=sys.stderr)
+                return 1
+            print(f"      DONE: {message}")
+            runtime = device_runtime_status(args.serial)
     if not runtime["python"] or not runtime["local_runtime"]:
         print(runtime_error_message(runtime), file=sys.stderr)
         return 1
     print(f"      runtime ready: python={runtime['python']} "
           f"local_backend={LOCAL_RUNTIME}")
+
+    if init_m3:
+        print("[M3] Initializing and installing M3 persistent-storage "
+              "metadata ...")
+        ok, message, summary = provision_m3_metadata(
+            constants, m3_image_size, m3_carrier_file, m3_out_dir,
+            args.serial)
+        if not ok:
+            print(f"ERROR: M3 metadata initialization failed: {message}",
+                  file=sys.stderr)
+            return 1
+        print(f"      DONE: {message} "
+              f"(mode={(summary or {}).get('mode', 'unknown')})")
 
     print("[9/9] Provisioning carrier and running fail-closed --stage-only "
           "four-gate checks...")
@@ -992,6 +2313,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="path to local release TAR to verify/stage")
     parser.add_argument("--rootfs", default=None,
                         help="optional local KDE ext4 rootfs image to install")
+    parser.add_argument("--python-runtime", default=None,
+                        help="local open-source ARM64 Python 3 runtime "
+                             "directory or .tar/.tar.gz/.tar.xz archive "
+                             "(bin/python3 or usr/bin/python3 layout)")
+    parser.add_argument("--python-runtime-sha256", default=None,
+                        help="optional SHA-256 of the --python-runtime archive")
+    parser.add_argument("--init-m3", action="store_true",
+                        help="initialize and install M3 persistent-storage "
+                             "metadata (manifest.json, bounded-view.json, "
+                             "m3-verify.json)")
+    parser.add_argument("--m3-carrier-file", default=None,
+                        help="optional local carrier file for M3 metadata")
+    parser.add_argument("--m3-image-size", type=int,
+                        default=DEFAULT_M3_IMAGE_SIZE,
+                        help="M3 carrier image size in bytes (default: 16 GiB)")
+    parser.add_argument("--m3-out-dir", default=None,
+                        help="optional local directory for generated M3 "
+                             "metadata files")
     parser.add_argument("--serial", default=None,
                         help="optional ADB device serial")
     parser.add_argument("--skip-blobs", action="store_true",

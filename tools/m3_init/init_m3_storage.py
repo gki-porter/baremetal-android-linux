@@ -102,10 +102,11 @@ def _physical_to_logical(extents, physical):
 
 def _validate_metadata(manifest, expected, bounded_view, prefix_guard,
                        suffix_guard, extents, image_size, guard_bytes,
-                       inode):
+                       inode, pin_output=None):
     """Run the exact storage.py manifest validator against in-memory data."""
     current_stat = "file_size=%d inode=%d" % (image_size, inode)
-    pin_output = "pinned with 0 blocks moved\n"
+    if pin_output is None:
+        pin_output = "pinned with 0 blocks moved\n"
     fiemap_output = _fiemap_text(extents)
 
     def read_at(physical, length):
@@ -139,7 +140,7 @@ def _validate_metadata(manifest, expected, bounded_view, prefix_guard,
 
 
 def _device_probe(args):
-    """Read-only probe of device geometry, stat and FIEMAP."""
+    """Read-only probe of device geometry, stat, pin state and FIEMAP."""
     start_path = Path(storage.M3_SYS_PARTITION) / "start"
     size_path = Path(storage.M3_SYS_PARTITION) / "size"
     uevent_path = Path(storage.M3_SYS_PARTITION) / "uevent"
@@ -166,6 +167,13 @@ def _device_probe(args):
     if proc.returncode != 0:
         raise ValueError("f2fs_io fiemap failed with rc=%d" % proc.returncode)
     extents = storage.parse_fiemap(proc.stdout.decode("utf-8", "replace"))
+    pin_proc = subprocess.run(
+        ["f2fs_io", "pinfile", "get", str(carrier)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    pin_output = pin_proc.stdout.decode("utf-8", "replace")
+    if (pin_proc.returncode != 0
+            or "pinned with 0 blocks moved" not in pin_output.lower()):
+        raise ValueError("carrier is not pinned with 0 blocks moved")
     with carrier.open("rb") as handle:
         prefix = handle.read(args.guard_bytes)
         handle.seek(args.image_size - args.guard_bytes)
@@ -173,7 +181,7 @@ def _device_probe(args):
     if len(prefix) != args.guard_bytes or len(suffix) != args.guard_bytes:
         raise ValueError("short carrier guard read")
     return (partition_size, start_sector, stat.st_ino, extents,
-            prefix, suffix)
+            prefix, suffix, pin_output)
 
 
 def generate_metadata(output_dir: Path, *, dry_run: bool = False,
@@ -207,11 +215,12 @@ def generate_metadata(output_dir: Path, *, dry_run: bool = False,
     if use_device:
         if carrier_file is not None or fiemap_file is not None:
             raise ValueError("--device cannot be combined with local file options")
-        partition_size, partition_start_sector, inode, extents, prefix, suffix = \
-            _device_probe(argparse.Namespace(
-                carrier=carrier, image_size=image_size,
-                guard_bytes=guard_bytes))
+        (partition_size, partition_start_sector, inode, extents, prefix,
+         suffix, pin_output) = _device_probe(argparse.Namespace(
+             carrier=carrier, image_size=image_size,
+             guard_bytes=guard_bytes))
     elif carrier_file is not None:
+        pin_output = None
         cpath = Path(carrier_file)
         if not cpath.is_file():
             raise ValueError("carrier file not found: " + str(cpath))
@@ -231,6 +240,7 @@ def generate_metadata(output_dir: Path, *, dry_run: bool = False,
         if len(prefix) != guard_bytes or len(suffix) != guard_bytes:
             raise ValueError("short carrier guard read")
     else:
+        pin_output = None
         if fiemap_file is not None:
             extents = _read_fiemap_file(Path(fiemap_file))
         else:
@@ -247,6 +257,7 @@ def generate_metadata(output_dir: Path, *, dry_run: bool = False,
 
     prefix_sha = _sha256(prefix)
     suffix_sha = _sha256(suffix)
+    metadata_source = "device-readonly" if use_device else "local-simulated"
     manifest = {
         "pinned": True,
         "file": carrier,
@@ -255,7 +266,16 @@ def generate_metadata(output_dir: Path, *, dry_run: bool = False,
         "partition_start_sector": partition_start_sector,
         "inode": inode,
         "extents": extents,
+        "metadata_source": metadata_source,
     }
+    if use_device:
+        manifest["device_identity"] = {
+            "partition": "userdata",
+            "partition_start_sector": partition_start_sector,
+            "partition_size": partition_size,
+            "inode": inode,
+            "pin_state": "pinned_with_0_blocks_moved",
+        }
     if raw_sha256 is not None:
         manifest["raw_sha256"] = raw_sha256
     view = {
@@ -266,6 +286,7 @@ def generate_metadata(output_dir: Path, *, dry_run: bool = False,
         "partition_start_sector": partition_start_sector,
         "inode": inode,
         "extents": extents,
+        "metadata_source": metadata_source,
     }
     bounded_view = {
         "plan_only": True,
@@ -274,6 +295,7 @@ def generate_metadata(output_dir: Path, *, dry_run: bool = False,
         "prefix_guard_bytes": guard_bytes,
         "suffix_guard_bytes": guard_bytes,
         "view": view,
+        "metadata_source": metadata_source,
     }
     test_blob = b"BML-M3-GUARD-TEST\n" + prefix[:4096] + suffix[-4096:]
     expected = {
@@ -282,6 +304,7 @@ def generate_metadata(output_dir: Path, *, dry_run: bool = False,
         "test_bytes": len(test_blob),
         "prefix_sha256": prefix_sha,
         "suffix_sha256": suffix_sha,
+        "metadata_source": metadata_source,
     }
     if ext4_sha256 is not None:
         if not HEX64_RE.match(ext4_sha256):
@@ -294,7 +317,7 @@ def generate_metadata(output_dir: Path, *, dry_run: bool = False,
 
     validation = _validate_metadata(
         manifest, expected, bounded_view, prefix, suffix, extents,
-        image_size, guard_bytes, inode)
+        image_size, guard_bytes, inode, pin_output=pin_output)
 
     files = {
         "manifest.json": manifest,

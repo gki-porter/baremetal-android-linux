@@ -26,6 +26,29 @@
 - `ledger_parser.py` —— 纯 Python 的 `ram16g_ro_ledger` `/proc` 报告解析器，计算 256 MiB 桶洁净度与覆盖缺口。
 - `boot-linux.sh` —— MT Manager / 终端一键本地起跳模板（含 wake lock 与 `setsid` 后台脱离，不刷写、不提权）。
 - `deploy-from-pc.py` —— 面向全新同款机器的一键部署脚本：校验 ADB/机型/内核/root/Stock 不变量，只读提取本机硬件与固件，部署完整控制器到 `/data/adb/vivo-native/controller/`，生成 `/data/adb/vivo-native/bin/bml-boot`，安装 `/sdcard/boot-linux.sh` 与 `/data/adb/vivo-native/boot-linux.sh`；传入 `--package` 时核验 SHA-256、写入载体并在设备运行时就绪后执行 fail-closed 四门禁 `--stage-only` 校验。
+- `deploy-from-pc.py` 的空机收尾自动化：
+  - `--python-runtime <目录|tar|tar.gz|tar.xz>` 及可选
+    `--python-runtime-sha256 <64位十六进制>`：校验本地开源 AArch64 ELF
+    Python 3 运行时，经 `/data/local/tmp` 暂存安装到
+    `/data/adb/vivo-native/runtime/`，生成可执行
+    `/data/adb/vivo-native/bin/python` 包装脚本并执行 `python --version`
+    冒烟校验；当设备端没有可执行 Python 且未显式提供该参数时，还会自动
+    探测 `--package` 内的 `runtime/bin/python3` 或
+    `runtime/usr/bin/python3` 开源运行时作为回退来源。
+  - `--init-m3`（正式部署锁定 `16 GiB`，可选 `--m3-out-dir <目录>`；
+    `--m3-carrier-file <路径>` 仅限 `--dry-run` 离线计划，正式安装拒绝本地模拟）：
+    通过设备端已有 Python 运行时调用 `tools/m3_init/init_m3_storage.py --device`
+    只读探测真实设备 carrier 几何与身份，强校验 `device-readonly` 三份元数据
+    （`manifest.json` / `bounded-view.json` / `m3-verify.json`），再经 staging
+    与远端 SHA-256 校验安装到 `/data/adb/vivo-native/releases/current/assets/`；
+    `--dry-run` 仅打印已校验计划，零设备写入。（上述空机自动化链路当前已完成
+    离线单元与集成测试验证，尚待全新空机实机端到端验收。）
+- `../../tools/initrd_builder/build_initrd_templates.py` —— 纯标准库、可逐
+  字节复现的 `daily-initrd-template.cpio.gz` 与
+  `initrd-m3-ext4.cpio.gz` 构建脚本（SVR4 newc + 确定性 gzip，支持可选
+  `--busybox`、`--musl-loader`、`--modules-dir`、`--e2fsck`、
+  `--m3-manifest`、`--dry-run` 与 `--allow-stub`），详见
+  [`../../tools/initrd_builder/README_zh.md`](../../tools/initrd_builder/README_zh.md)。
 - `README.md` —— 英文说明。
 
 ## 实测基线（参考硬件，诚实摘要）

@@ -36,6 +36,31 @@ BareMetal-Linux. Everything hardware-specific is declared in
   installs `/sdcard/boot-linux.sh` and `/data/adb/vivo-native/boot-linux.sh`,
   and with `--package` verifies SHA-256, provisions the carrier and runs the
   fail-closed four-gate `--stage-only` check when the device runtime is ready.
+- Automated blank-device finalization in `deploy-from-pc.py`:
+  - `--python-runtime <dir|tar|tar.gz|tar.xz>` with optional
+    `--python-runtime-sha256 <64-hex>` validates an open-source AArch64 ELF
+    Python 3 runtime, stages it to `/data/adb/vivo-native/runtime/`, generates
+    the executable `/data/adb/vivo-native/bin/python` wrapper and runs a
+    `python --version` smoke check. When a device has no executable Python and
+    no explicit runtime was supplied, `--package` is also scanned for an
+    embedded `runtime/bin/python3` or `runtime/usr/bin/python3` runtime.
+  - `--init-m3` (with `--m3-image-size <bytes>` locked to `16 GiB` for formal
+    deployment, optional `--m3-out-dir <dir>`, and `--m3-carrier-file <path>`
+    restricted to `--dry-run` offline planning only) invokes
+    `tools/m3_init/init_m3_storage.py --device` through the device Python
+    runtime to read real on-device carrier geometry/identity, validates the
+    `device-readonly` `manifest.json` / `bounded-view.json` / `m3-verify.json`
+    documents, and installs them through `/data/local/tmp` staging with remote
+    SHA-256 verification to `/data/adb/vivo-native/releases/current/assets/`.
+    `--dry-run` prints the validated plan with zero device writes. (These
+    blank-device automation paths are verified via offline unit/integration
+    tests; clean-device hardware validation is still pending.)
+- `../../tools/initrd_builder/build_initrd_templates.py` — pure-stdlib
+  reproducible builder for `daily-initrd-template.cpio.gz` and
+  `initrd-m3-ext4.cpio.gz` (SVR4 newc + deterministic gzip, optional
+  `--busybox`, `--musl-loader`, `--modules-dir`, `--e2fsck`, `--m3-manifest`,
+  `--dry-run` and `--allow-stub`); see
+  [`../../tools/initrd_builder/README.md`](../../tools/initrd_builder/README.md).
 - `README_zh.md` — Chinese documentation.
 
 ## Measured Baseline (Reference Hardware, Honest Summary)
