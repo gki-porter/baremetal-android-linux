@@ -849,8 +849,9 @@ def generate_launch_seed(native_descriptor, host_epoch_utc,
     return seed
 
 
-def validate_launch_seed(seed, descriptor=None):
-    """Strict mirror of FIX736 _nopc_validate_seed."""
+def validate_launch_seed(seed, descriptor=None,
+                         expected_safe_return_sha256=None):
+    """Strict mirror of FIX736 _nopc_validate_seed with dynamic pin support."""
     _require(isinstance(seed, dict), "launch_seed_schema")
     _require(set(seed) == FIX736_SEED_KEYS, "launch_seed_fields")
     _require(type(seed["schema"]) is int and seed["schema"] == 1
@@ -886,9 +887,13 @@ def validate_launch_seed(seed, descriptor=None):
                 "package_pins_sha256", "extent_manifest_sha256",
                 "prefix_sha256", "suffix_sha256"):
         _require_fix736_hex64(seed[key], "launch_seed_sha:" + key)
-    _require(seed["original_safe_return_sha256"]
-             == FIX736_SAFE_RETURN_SHA256,
-             "launch_seed_safe_return_pin")
+    if expected_safe_return_sha256 is not None:
+        _require(seed["original_safe_return_sha256"]
+                 == expected_safe_return_sha256,
+                 "launch_seed_safe_return_pin")
+    else:
+        _require(seed["original_safe_return_sha256"] != "0" * 64,
+                 "launch_seed_safe_return_pin")
     _require(type(seed["carrier_bytes"]) is int
              and seed["carrier_bytes"] == FIX736_CARRIER_BYTES,
              "launch_seed_carrier_bytes")

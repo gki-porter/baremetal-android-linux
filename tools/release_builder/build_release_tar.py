@@ -46,7 +46,9 @@ CORE_USERLAND_FILES = (
 )
 
 DEFAULT_BOOTSTRAP_FILE = "core/stage2/bml_bootstrap.py"
+DEFAULT_SAFE_RETURN_FILE = "core/initrd/original-safe-return-android"
 BOOTSTRAP_MEMBER = PACKAGE_PREFIX + "/bml_bootstrap.py"
+SAFE_RETURN_MEMBER = PACKAGE_PREFIX + "/original-safe-return-android"
 PYTHON_MEMBER = PACKAGE_PREFIX + "/python"
 
 SKIPPED_DIR_NAMES = frozenset({"__pycache__", ".git"})
@@ -143,7 +145,8 @@ def collect_entries(repo_root: Path, blobs_dir: Path | None,
                     bridges_dir: Path | None,
                     original_init: Path | None = None,
                     python_bin: Path | None = None,
-                    bootstrap_py: Path | None = None
+                    bootstrap_py: Path | None = None,
+                    safe_return_script: Path | None = None
                     ) -> list[tuple[str, Path]]:
     repo_root = Path(repo_root)
     entries: list[tuple[str, Path]] = []
@@ -174,6 +177,18 @@ def collect_entries(repo_root: Path, blobs_dir: Path | None,
                 "required repository file missing: "
                 + DEFAULT_BOOTSTRAP_FILE)
         entries.append((BOOTSTRAP_MEMBER, default_boot))
+    if safe_return_script is not None:
+        sr_path = Path(safe_return_script)
+        if not sr_path.is_file():
+            raise BuildError(f"safe-return script not found: {sr_path}")
+        entries.append((SAFE_RETURN_MEMBER, sr_path))
+    else:
+        default_sr = repo_root / DEFAULT_SAFE_RETURN_FILE
+        if not default_sr.is_file():
+            raise BuildError(
+                "required repository file missing: "
+                + DEFAULT_SAFE_RETURN_FILE)
+        entries.append((SAFE_RETURN_MEMBER, default_sr))
     if blobs_dir is not None:
         entries.extend(_collect_optional_tree(Path(blobs_dir), "device-blobs"))
     if bridges_dir is not None:
@@ -210,17 +225,18 @@ def build_release_bytes(repo_root: Path, blobs_dir: Path | None = None,
                         bridges_dir: Path | None = None,
                         original_init: Path | None = None,
                         python_bin: Path | None = None,
-                        bootstrap_py: Path | None = None
+                        bootstrap_py: Path | None = None,
+                        safe_return_script: Path | None = None
                         ) -> tuple[bytes, dict[str, str], list[str]]:
     entries = collect_entries(
         Path(repo_root), blobs_dir, bridges_dir,
         original_init=original_init, python_bin=python_bin,
-        bootstrap_py=bootstrap_py)
+        bootstrap_py=bootstrap_py, safe_return_script=safe_return_script)
     members: list[tuple[str, bytes, int]] = []
     pins: dict[str, str] = {}
     for arcname, path in entries:
         data = path.read_bytes()
-        mode = (0o755 if arcname == PACKAGE_PREFIX + "/python"
+        mode = (0o755 if arcname in (PYTHON_MEMBER, SAFE_RETURN_MEMBER)
                 else _file_mode(data, path.suffix))
         members.append((arcname, data, mode))
         rel = arcname
@@ -381,6 +397,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="optional Stage 2 bootstrap script override to "
                              "pack as bml-package/bml_bootstrap.py "
                              "(default: core/stage2/bml_bootstrap.py)")
+    parser.add_argument("--safe-return-script", default=None,
+                        help="optional safe-return script override to pack as "
+                             "bml-package/original-safe-return-android "
+                             "(default: core/initrd/original-safe-return-android)")
     parser.add_argument("--require-original-init", action="store_true",
                         help="fail closed if --original-init is not supplied")
     parser.add_argument("--verify-double-build", action="store_true",
@@ -411,6 +431,8 @@ def main(argv: list[str] | None = None) -> int:
                   if args.python_bin else None)
     bootstrap_py = (Path(args.bootstrap_py).resolve()
                     if args.bootstrap_py else None)
+    safe_return_script = (Path(args.safe_return_script).resolve()
+                          if args.safe_return_script else None)
     if args.require_original_init and original_init is None:
         print("ERROR: --require-original-init set without --original-init",
               file=sys.stderr)
@@ -454,7 +476,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         first_bytes, pins, member_names = build_release_bytes(
             repo_root, blobs_dir, bridges_dir, original_init=original_init,
-            python_bin=python_bin, bootstrap_py=bootstrap_py)
+            python_bin=python_bin, bootstrap_py=bootstrap_py,
+            safe_return_script=safe_return_script)
         check = verify_release_bytes(
             first_bytes, require_original_init=args.require_original_init)
         if not check["ok"]:
@@ -465,7 +488,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.verify_double_build:
             second_bytes, second_pins, _ = build_release_bytes(
                 repo_root, blobs_dir, bridges_dir, original_init=original_init,
-                python_bin=python_bin, bootstrap_py=bootstrap_py)
+                python_bin=python_bin, bootstrap_py=bootstrap_py,
+                safe_return_script=safe_return_script)
             if second_pins != pins:
                 raise BuildError("double build produced different pin sets")
             if second_bytes != first_bytes:

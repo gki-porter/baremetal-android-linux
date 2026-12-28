@@ -136,7 +136,7 @@
 为了对开源社区完全诚实、可追溯，明确区分以下三层范围：
 
 1. **参考机实机已验证成果**：上表中标注为 **L4 / L3 / L2** 的各项能力均已在锁 Bootloader 的 **vivo Pad6 Pro（`PA2671` / `DPD2540` / `SM8850` / Linux `6.12.58` GKI）** 上实机验证；标注为 **L1** 的最新 `FIX738` 电源键统一时钟域与手动返航清理改进已完成离线单测，正待实机长测闭环。
-2. **本开源仓库直接交付的完整端到端源码与工具链（`v0.4.0-preview` — 全启动链源码 100% 闭环）**：
+2. **本开源仓库直接交付的完整端到端源码与工具链（`v0.4.1-preview` — 端到端启动链源码对齐）**：
    - **核心内核交接与内存模块源码（`kernel/`，GPL-2.0）**：`stagec_joint/`（Stage C 内存热切内核模块）、`ram16g_ro_ledger/`（物理内存只读账本与四门禁报告模块）、`vhp/`（Movable 物理内存热插拔回收模块）及 `stagec_payload/`（`payload.bin` 与 `control-progress-linked-page.bin` 的 C/ARM64 汇编/Python 生成器源码），均附 `Makefile` 与双语编译文档（[kernel/README_zh.md](kernel/README_zh.md)）。
    - **设备无关核心层、Stage 1 引导与 Stage 2 Bootstrap（`core/`）**：零依赖 `device.yaml` 校验器、四门禁/存储/initrd/回执编排器、脱敏后的 `core/initrd/original-init` 与 `core/initrd/local-bootstrap.sh`、完整开源的 **Stage 2 Bootstrap 与桌面会话编排器（`core/stage2/bml_bootstrap.py` 与 `core/stage2/native_local_stage2.py`，已默认打包并锁定进每份 `release.tar`）**、统一 `CLOCK_MONOTONIC` 电源键管理、触摸防误触、主动温控与动态调频守护、零空载 CPU PipeWire 麦克风桥接、安全返航清理引擎、只读系统体检与主动笔分辨率修复。
    - **开源硬件桥接 C 源码（`bridges/`）**：`touch/vts_thp_uinput.c`、`touch/nvt_diff_uinput.c`、`display/libdrm_duallm_kde.c` 及交叉编译 `Makefile`（支持 `CROSS_COMPILE=aarch64-linux-gnu-` 一键编译）。

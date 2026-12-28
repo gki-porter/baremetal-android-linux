@@ -164,6 +164,11 @@ def make_seed_fixture(temp, package_pins_bytes, original_init_sha):
         key: sha256_bytes(key.encode())
         for key in ("initrd", "manifest", "view", "expected", "guard_report")
     }
+    pins_map = json.loads(package_pins_bytes.decode("utf-8"))
+    safe_return_sha = pins_map.get(
+        "original-safe-return-android",
+        sha256_bytes(b"safe-return-fixture"),
+    )
     seed = {
         "schema": 1,
         "kind": "baremetal-nopc-launch-seed",
@@ -176,8 +181,7 @@ def make_seed_fixture(temp, package_pins_bytes, original_init_sha):
         "prepared_sha256": prepared,
         "guard_report": {"ok": True},
         "original_init_sha256": original_init_sha,
-        "original_safe_return_sha256":
-            sha256_bytes(b"safe-return-fixture"),
+        "original_safe_return_sha256": safe_return_sha,
         "descriptor_sha256": sha256_bytes(canonical),
         "carrier_bytes": carrier_bytes,
         "payload_offset": payload_offset,
@@ -619,6 +623,116 @@ class ReleaseBuilderStage2Test(unittest.TestCase):
             self.assertEqual(doc["package"]["pins_count"], len(pins))
             self.assertEqual(doc["device_actions"], 0)
             self.assertFalse((package / "launch.json").exists())
+
+    def test_release_tar_feeds_real_runtime_initrd_generate_launch_seed(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            out = temp / "release-e2e.tar"
+            build = run_cmd([
+                sys.executable, "-B", str(BUILDER),
+                "--output", str(out),
+                "--original-init", str(ROOT / "core" / "initrd" / "original-init"),
+                "--require-original-init",
+                "--verify-double-build",
+            ], cwd=ROOT)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            raw_tar = out.read_bytes()
+            package = temp / "bml-package"
+            with tarfile.open(str(out), "r:") as archive:
+                for member in archive.getmembers():
+                    rel = member.name[len("bml-package/"):]
+                    target = package / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(archive.extractfile(member).read())
+            pins_bytes = (package / "PACKAGE-PINS.json").read_bytes()
+            pins = json.loads(pins_bytes.decode("utf-8"))
+            self.assertIn("original-safe-return-android", pins)
+            # Call the REAL devices/vivo-pad6-pro-sm8850/runtime/initrd.py
+            # generate_launch_seed() directly with the built PACKAGE-PINS.json!
+            runtime_dir = ROOT / "devices" / "vivo-pad6-pro-sm8850" / "runtime"
+            probe = r"""
+import hashlib, json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import initrd
+pins_bytes = pathlib.Path(sys.argv[2]).read_bytes()
+tar_bytes = pathlib.Path(sys.argv[3]).read_bytes()
+pins = json.loads(pins_bytes.decode("utf-8"))
+hex_a = hashlib.sha256(b"e2e-fixture").hexdigest()
+extents = [{
+    "device": "/dev/block/by-name/userdata",
+    "carrier_offset": 0,
+    "length": initrd.FIX736_CARRIER_BYTES,
+    "physical_offset": 0x100000,
+}]
+native_desc = {
+    "schema": 1,
+    "kind": "vivo-nopc-live",
+    "run_marker": "e2e-test",
+    "carrier_bytes": initrd.FIX736_CARRIER_BYTES,
+    "payload_offset": initrd.FIX736_PAYLOAD_OFFSET,
+    "payload_bytes": len(tar_bytes),
+    "payload_sha256": hashlib.sha256(tar_bytes).hexdigest(),
+    "package_pins_sha256": hashlib.sha256(pins_bytes).hexdigest(),
+    "partition_geometry_sha256": hex_a,
+    "extent_manifest_sha256": initrd.fix736_extent_manifest_sha256(extents),
+    "prefix_sha256": hex_a,
+    "suffix_sha256": hex_a,
+    "extents": extents,
+    "manual_return": True,
+    "debug_ncm": False,
+}
+prepared = {k: hex_a for k in initrd.FIX736_PREPARED_KEYS}
+guard = {"ok": True, "read_only": True}
+seed = initrd.generate_launch_seed(
+    native_desc, 1700000000, prepared, guard, pins_bytes,
+    init_override_sha256=pins["original-init"],
+)
+assert seed["original_safe_return_sha256"] == pins["original-safe-return-android"]
+print(json.dumps(seed, sort_keys=True))
+"""
+            res = run_cmd([
+                sys.executable, "-B", "-c", probe,
+                str(runtime_dir), str(package / "PACKAGE-PINS.json"), str(out),
+            ], cwd=ROOT)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            seed_doc = json.loads(res.stdout)
+            self.assertEqual(
+                seed_doc["original_safe_return_sha256"],
+                pins["original-safe-return-android"],
+            )
+
+    def test_stage2_mount_plan_loop_mounts_kde_rootfs_image_to_kde_lower(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            fake_img = temp / "kde-rootfs.img"
+            fake_img.write_bytes(b"EXT4-IMAGE-PLACEHOLDER")
+            missing_lower = temp / "mnt" / "kde_lower"
+            probe = r"""
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import native_local_stage2 as s2
+plan = s2.build_mount_plan(
+    kde_root=pathlib.Path(sys.argv[2]) / "kde_root",
+    lower=pathlib.Path(sys.argv[3]),
+    persist_root=pathlib.Path(sys.argv[2]) / "m3",
+    overlay_upper=pathlib.Path(sys.argv[2]) / "upper",
+    overlay_work=pathlib.Path(sys.argv[2]) / "work",
+    persist_home=pathlib.Path(sys.argv[2]) / "home",
+    kde_rootfs_candidates=(sys.argv[4],),
+)
+by_id = {op["id"]: op for op in plan["operations"]}
+assert by_id["kde_lower_loop_mount"]["action"] == "mount", by_id["kde_lower_loop_mount"]
+assert by_id["kde_lower_loop_mount"]["options"] == "loop,ro"
+assert by_id["overlay_mount"]["action"] == "mount", by_id["overlay_mount"]
+print("OK")
+"""
+            res = run_cmd([
+                sys.executable, "-B", "-c", probe,
+                str(ROOT / "core" / "stage2"), str(temp),
+                str(missing_lower), str(fake_img),
+            ], cwd=ROOT)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), "OK")
 
 
 if __name__ == "__main__":

@@ -615,13 +615,20 @@ def repair_dev_nodes(dev_root=DEV_ROOT, proc_misc=Path("/proc/misc"),
     return result
 
 
+KDE_ROOTFS_IMAGE_CANDIDATES = (
+    "/data/gsi/baremetal-linux/kde-rootfs.img",
+    "/mnt/m3-persist/kde-rootfs.img",
+)
+
+
 def build_mount_plan(kde_root=KDE_ROOT, lower=KDE_LOWER,
                      persist_root=PERSIST_ROOT,
                      persist_devices=PERSIST_DEVICE_CANDIDATES,
                      overlay_upper=OVERLAY_UPPER,
                      overlay_work=OVERLAY_WORK,
-                     persist_home=PERSIST_HOME):
-    """Build the persistent ext4 + OverlayFS + home bind mount plan."""
+                     persist_home=PERSIST_HOME,
+                     kde_rootfs_candidates=KDE_ROOTFS_IMAGE_CANDIDATES):
+    """Build the persistent ext4 + kde_lower loop + OverlayFS + home bind mount plan."""
     kde_root = Path(kde_root)
     lower = Path(lower)
     persist_root = Path(persist_root)
@@ -686,6 +693,40 @@ def build_mount_plan(kde_root=KDE_ROOT, lower=KDE_LOWER,
             "current": "present" if exists else "missing",
             "idempotence": "mkdir -p with fixed mode; never follows symlink",
         })
+    lower_entry = _mount_for(mounts, lower)
+    kde_img_choice = None
+    for img_cand in (kde_rootfs_candidates or ()):
+        img_path = Path(img_cand)
+        if img_path.is_file():
+            kde_img_choice = str(img_path)
+            break
+    if lower_entry is not None:
+        lower_action = "skip"
+        lower_status = "mounted"
+    elif lower.is_dir() and any(lower.iterdir()):
+        lower_action = "skip"
+        lower_status = "present_dir"
+    elif kde_img_choice is not None:
+        lower_action = "mount"
+        lower_status = "not_mounted"
+    elif lower.is_dir():
+        lower_action = "skip"
+        lower_status = "present_dir"
+    else:
+        lower_action = "blocked"
+        lower_status = "lower_missing"
+    operations.append({
+        "id": "kde_lower_loop_mount",
+        "required": True,
+        "fstype": "ext4",
+        "source": kde_img_choice,
+        "candidates": list(kde_rootfs_candidates or ()),
+        "target": _p(lower),
+        "options": "loop,ro",
+        "action": lower_action,
+        "current": lower_status,
+        "idempotence": "skip when /mnt/kde_lower is already mounted or populated",
+    })
     overlay_options = (
         "lowerdir=%s,upperdir=%s,workdir=%s"
         % (_p(lower), _p(overlay_upper), _p(overlay_work))
@@ -698,9 +739,10 @@ def build_mount_plan(kde_root=KDE_ROOT, lower=KDE_LOWER,
         else:
             overlay_action = "blocked"
             overlay_status = "mounted_other_fs"
-    elif lower.is_dir():
+    elif lower_action in ("skip", "mount"):
         overlay_action = "mount"
-        overlay_status = "not_mounted"
+        overlay_status = ("not_mounted" if lower_action == "skip"
+                          else "mount_after_lower_loop")
     else:
         overlay_action = "blocked"
         overlay_status = "lower_missing"

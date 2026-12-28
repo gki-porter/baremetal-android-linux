@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+#
+# Fail-closed safe-return helper executed when exiting native bare-metal Linux
+# to return cleanly to Stock Android (preserving Verified Boot: green and
+# locked bootloader state).
+set -u
+
+log() {
+    printf 'BML_SAFE_RETURN %s\n' "$1" > /dev/pmsg0 2>/dev/null || true
+    printf 'BML_SAFE_RETURN %s\n' "$1" >&2
+}
+
+log "start"
+sync
+
+for mp in /mnt/kde_root/root /mnt/kde_root /mnt/kde_lower /mnt/m3-persist; do
+    if mountpoint -q "$mp" 2>/dev/null; then
+        umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+    fi
+done
+
+sync
+log "reboot_to_android"
+if command -v reboot >/dev/null 2>&1; then
+    exec reboot -f
+fi
+exit 0
