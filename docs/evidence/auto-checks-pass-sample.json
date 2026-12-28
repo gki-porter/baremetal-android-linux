@@ -1,0 +1,43 @@
+{
+  "schema": "bml-auto-checks/1",
+  "run_id": "<redacted>",
+  "uptime_s": "846.56",
+  "ok": true,
+  "read_only": true,
+  "device_actions": 0,
+  "failed": [],
+  "unverified": [],
+  "live_processes": {
+    "kwin_wayland": "running",
+    "plasmashell": "running",
+    "maliit_keyboard": "running",
+    "vts_thp_uinput": {
+      "fds": ["/dev/uinput", "/dev/vts_thp0"]
+    },
+    "stage2_supervisor": "running"
+  },
+  "kwin_event_fds": [
+    {"event": "event0", "name": "gpio-keys"},
+    {"event": "event1", "name": "vivo_ts_fp"},
+    {"event": "event5", "name": "vivo_nvt_diff_touchscreen"},
+    {"event": "event6", "name": "pmic_pwrkey"},
+    {"event": "event7", "name": "pmic_resin"}
+  ],
+  "helpers_status": {
+    "bt_gate": {"bluetoothd_owned": true, "hci0_powered": true, "status": "ready"},
+    "maliit": {"state": "running"},
+    "powerkey_screen_fix": {"active": true, "power_key_rows": 2, "screen_enabled": true, "screen_off_mode": "brightness"},
+    "thermal_guard_fix": {"active": true, "return_required": false},
+    "touch_inhibit_fix": {"active": true, "grabbed_count": 0},
+    "volkey_fix": {"ok": true, "reason": "running"}
+  },
+  "supervisor_heartbeat": {
+    "kwin": true,
+    "kwin_miss": 0,
+    "telemetry_failures": 0,
+    "thermal_missing_streak": 0,
+    "up": 846.24
+  },
+  "checks_passed_count": 26,
+  "checks_failed_count": 0
+}

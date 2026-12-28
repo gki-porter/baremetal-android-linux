@@ -26,6 +26,10 @@ PACKAGE_PREFIX = "bml-package"
 PACKAGE_PINS_NAME = PACKAGE_PREFIX + "/PACKAGE-PINS.json"
 
 CORE_USERLAND_FILES = (
+    "core/__init__.py",
+    "core/profile.py",
+    "core/power/__init__.py",
+    "core/power/input_events.py",
     "core/power/powerkey_screen_fix.py",
     "core/power/touch_inhibit_fix.py",
     "core/power/baremetal-sleep.sh",
@@ -33,11 +37,17 @@ CORE_USERLAND_FILES = (
     "core/thermal/dynfreq.py",
     "core/audio/pw_agm_mic_bridge.py",
     "core/handoff/teardown_return_fix.py",
+    "core/desktop/__init__.py",
     "core/desktop/baremetal-health-check.py",
     "core/desktop/pen_res_fix.py",
     "core/desktop/autobright_toggle.sh",
+    "core/stage2/native_local_stage2.py",
     "devices/vivo-pad6-pro-sm8850/device.yaml",
 )
+
+DEFAULT_BOOTSTRAP_FILE = "core/stage2/bml_bootstrap.py"
+BOOTSTRAP_MEMBER = PACKAGE_PREFIX + "/bml_bootstrap.py"
+PYTHON_MEMBER = PACKAGE_PREFIX + "/python"
 
 SKIPPED_DIR_NAMES = frozenset({"__pycache__", ".git"})
 SKIPPED_SUFFIXES = (".pyc", ".pyo")
@@ -156,7 +166,14 @@ def collect_entries(repo_root: Path, blobs_dir: Path | None,
         boot_path = Path(bootstrap_py)
         if not boot_path.is_file():
             raise BuildError(f"bootstrap script not found: {boot_path}")
-        entries.append((PACKAGE_PREFIX + "/bml_bootstrap.py", boot_path))
+        entries.append((BOOTSTRAP_MEMBER, boot_path))
+    else:
+        default_boot = repo_root / DEFAULT_BOOTSTRAP_FILE
+        if not default_boot.is_file():
+            raise BuildError(
+                "required repository file missing: "
+                + DEFAULT_BOOTSTRAP_FILE)
+        entries.append((BOOTSTRAP_MEMBER, default_boot))
     if blobs_dir is not None:
         entries.extend(_collect_optional_tree(Path(blobs_dir), "device-blobs"))
     if bridges_dir is not None:
@@ -361,8 +378,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="optional ARM64 python binary to pack as "
                              "bml-package/python (used by local-bootstrap.sh)")
     parser.add_argument("--bootstrap-py", default=None,
-                        help="optional Stage 2 bootstrap script to pack as "
-                             "bml-package/bml_bootstrap.py (used by local-bootstrap.sh)")
+                        help="optional Stage 2 bootstrap script override to "
+                             "pack as bml-package/bml_bootstrap.py "
+                             "(default: core/stage2/bml_bootstrap.py)")
     parser.add_argument("--require-original-init", action="store_true",
                         help="fail closed if --original-init is not supplied")
     parser.add_argument("--verify-double-build", action="store_true",
@@ -463,6 +481,11 @@ def main(argv: list[str] | None = None) -> int:
             written, require_original_init=args.require_original_init)
         if not check["ok"]:
             raise BuildError("written archive pin verification failed")
+        has_bml_bootstrap = (
+            BOOTSTRAP_MEMBER in member_names
+            and "bml_bootstrap.py" in pins
+        )
+        has_python_bin = PYTHON_MEMBER in member_names
         summary = {
             "ok": True,
             "output": str(output.resolve()),
@@ -473,6 +496,8 @@ def main(argv: list[str] | None = None) -> int:
             "pins_count": check["pins_count"],
             "pins_sha256": check["pins_sha256"],
             "has_original_init": check["has_original_init"],
+            "has_bml_bootstrap": has_bml_bootstrap,
+            "has_python_bin": has_python_bin,
             "unpinned": len(check["unpinned"]),
             "missing": len(check["missing"]),
             "mismatched": len(check["mismatched"]),

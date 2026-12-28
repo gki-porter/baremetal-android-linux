@@ -1,0 +1,22 @@
+{
+  "boot_sha16": "<redacted>",
+  "uptime_s": "757.65",
+  "bootreason": "reboot,userrequested,recovery",
+  "selinux": "Enforcing",
+  "su_present": true,
+  "root_context_verified": true,
+  "checks": {
+    "locked_1": true,
+    "avb_green": true,
+    "enforcing": true,
+    "boot_completed": true,
+    "bt_off": true,
+    "cpus_0_7": true,
+    "project_modules_0": true,
+    "wakealarm_empty": true
+  },
+  "all_shell_readable_invariants_ok": true,
+  "panic_on_oops": "1",
+  "wakealarm_bytes_sysfs": "0",
+  "note": "read-only Stock Android check after returning from a live native Linux session; zero writes"
+}

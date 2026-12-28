@@ -136,12 +136,12 @@
 为了对开源社区完全诚实、可追溯，明确区分以下三层范围：
 
 1. **参考机实机已验证成果**：上表中标注为 **L4 / L3 / L2** 的各项能力均已在锁 Bootloader 的 **vivo Pad6 Pro（`PA2671` / `DPD2540` / `SM8850` / Linux `6.12.58` GKI）** 上实机验证；标注为 **L1** 的最新 `FIX738` 电源键统一时钟域与手动返航清理改进已完成离线单测，正待实机长测闭环。
-2. **本开源仓库直接交付的完整核心源码与工具链（`v0.3.0-preview`）**：
+2. **本开源仓库直接交付的完整端到端源码与工具链（`v0.4.0-preview` — 全启动链源码 100% 闭环）**：
    - **核心内核交接与内存模块源码（`kernel/`，GPL-2.0）**：`stagec_joint/`（Stage C 内存热切内核模块）、`ram16g_ro_ledger/`（物理内存只读账本与四门禁报告模块）、`vhp/`（Movable 物理内存热插拔回收模块）及 `stagec_payload/`（`payload.bin` 与 `control-progress-linked-page.bin` 的 C/ARM64 汇编/Python 生成器源码），均附 `Makefile` 与双语编译文档（[kernel/README_zh.md](kernel/README_zh.md)）。
-   - **设备无关核心层与 Stage 1 引导脚本（`core/`）**：零依赖 `device.yaml` 校验器、四门禁/存储/initrd/回执编排器、脱敏后的 `core/initrd/original-init` 与 `core/initrd/local-bootstrap.sh`、统一 `CLOCK_MONOTONIC` 电源键管理、触摸防误触、主动温控与动态调频守护、零空载 CPU PipeWire 麦克风桥接、安全返航清理引擎、只读系统体检与主动笔分辨率修复。
+   - **设备无关核心层、Stage 1 引导与 Stage 2 Bootstrap（`core/`）**：零依赖 `device.yaml` 校验器、四门禁/存储/initrd/回执编排器、脱敏后的 `core/initrd/original-init` 与 `core/initrd/local-bootstrap.sh`、完整开源的 **Stage 2 Bootstrap 与桌面会话编排器（`core/stage2/bml_bootstrap.py` 与 `core/stage2/native_local_stage2.py`，已默认打包并锁定进每份 `release.tar`）**、统一 `CLOCK_MONOTONIC` 电源键管理、触摸防误触、主动温控与动态调频守护、零空载 CPU PipeWire 麦克风桥接、安全返航清理引擎、只读系统体检与主动笔分辨率修复。
    - **开源硬件桥接 C 源码（`bridges/`）**：`touch/vts_thp_uinput.c`、`touch/nvt_diff_uinput.c`、`display/libdrm_duallm_kde.c` 及交叉编译 `Makefile`（支持 `CROSS_COMPILE=aarch64-linux-gnu-` 一键编译）。
    - **完整参考机型与动态校验 No-PC 运行时（`devices/vivo-pad6-pro-sm8850/`）**：`device.yaml`、完整脱敏的 No-PC Stage C / KGSL 本地运行时（支持通过本地 `release-manifest.json` / `--manifest` 动态校验第三方自编译 `.ko`/payload，不再写死个人哈希）、`boot-linux.sh` 与电脑端部署脚本 `deploy-from-pc.py`，并附通用新机型模板（`devices/_template-qcom-gki/`）。
-   - **可复现本地构建、M3 初始化与实机证据（`tools/`、`docs/evidence/`）**：确定性 `release.tar` + `release-manifest.json` 组装器（`tools/release_builder/build_release_tar.py`）、M3 持久盘元数据初始化工具（`tools/m3_init/init_m3_storage.py`）、纯净零隐私 KDE Plasma 6 根文件系统构建脚本（`tools/rootfs_builder/build_kde_rootfs.sh`）、只读固件提取脚本、OTA 校准工具、`pstore` 崩溃解码器、脱敏实机运行证据日志（`docs/evidence/`），以及 **Python 3.10 / 3.11 / 3.12 全覆盖 100/100 单测与合规门禁**。
+   - **可复现本地构建、M3 初始化与实机证据（`tools/`、`docs/evidence/`）**：确定性 `release.tar` + `release-manifest.json` 组装器（`tools/release_builder/build_release_tar.py`，默认自动打包 `bml-package/bml_bootstrap.py`）、M3 持久盘元数据初始化工具（`tools/m3_init/init_m3_storage.py`）、纯净零隐私 KDE Plasma 6 根文件系统构建脚本（`tools/rootfs_builder/build_kde_rootfs.sh`）、只读固件提取脚本、OTA 校准工具、`pstore` 崩溃解码器、脱敏实机运行证据日志（`docs/evidence/`：含正常 26/26 全绿检查、`vivo-health-check`、返航后原厂绿锁不变量检查与异常兜底清理回执），以及 **Python 3.10 / 3.11 / 3.12 全覆盖 110/110 单测与合规门禁**。
 3. **实机热切前所需的用户侧本机前置条件（不随仓库分发）**：
    - 用户自主拥有的**原厂安卓临时 / 现有运行时 Root 权限（`su`）——全程无需解除 Bootloader 锁**（保持 `flash.locked=1` 绿锁；**本仓库不含任何提权或解锁工具**，详见 [SECURITY.md](SECURITY.md)）；
    - 平板端可用的 Android Python 3 运行时（例如 `/data/adb/vivo-native/bin/python` 或 `/usr/bin/python3`），用于在设备本地执行 `--provision-carrier`、`--stage-only` 与 `--boot`；
@@ -172,6 +172,7 @@ python3 tools/release_builder/build_release_tar.py \
   --out ./out/release.tar \
   --original-init ./core/initrd/original-init \
   --require-original-init \
+  --python-bin /path/to/your-aarch64-python3 \
   --bridges-dir ./bridges/build \
   --assets-dir ./out/kernel-assets \
   --generate-manifest ./out/release-manifest.json \
@@ -205,6 +206,7 @@ cp -r devices/_template-qcom-gki devices/<vendor>-<model>-<soc>
 | **跨设备与安卓 OTA 移植指南** | [docs/PORTING_GUIDE.md](docs/PORTING_GUIDE.md) | [docs/PORTING_GUIDE_zh.md](docs/PORTING_GUIDE_zh.md) |
 | 硬件支持矩阵 | [docs/HARDWARE_MATRIX.md](docs/HARDWARE_MATRIX.md) | [docs/HARDWARE_MATRIX_zh.md](docs/HARDWARE_MATRIX_zh.md) |
 | 核心内核交接与内存模块源码（GPL-2.0） | [kernel/README.md](kernel/README.md) | [kernel/README_zh.md](kernel/README_zh.md) |
+| Stage 2 Bootstrap 与桌面会话编排器 | [core/stage2/README.md](core/stage2/README.md) | [core/stage2/README_zh.md](core/stage2/README_zh.md) |
 | 开源硬件桥接源码（THP2 与 Quad-LM） | [bridges/README.md](bridges/README.md) | [bridges/README_zh.md](bridges/README_zh.md) |
 | 纯净 KDE 根文件系统构建指南 | [tools/rootfs_builder/README.md](tools/rootfs_builder/README.md) | [tools/rootfs_builder/README_zh.md](tools/rootfs_builder/README_zh.md) |
 | 实机脱敏原始运行日志证据 | [docs/evidence/README.md](docs/evidence/README.md) | [docs/evidence/README.md](docs/evidence/README.md) |
