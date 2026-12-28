@@ -51,6 +51,58 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def collect_asset_hashes(assets_dir: Path, exclude=None) -> dict[str, str]:
+    """Hash all regular local asset files under assets_dir deterministically."""
+    root = Path(assets_dir)
+    if not root.exists():
+        raise BuildError(f"assets directory not found: {root}")
+    if not root.is_dir():
+        raise BuildError(f"assets path is not a directory: {root}")
+    exclude_path = None
+    if exclude is not None:
+        try:
+            exclude_path = Path(exclude).resolve()
+        except OSError:
+            exclude_path = None
+    assets: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        if exclude_path is not None:
+            try:
+                if path.resolve() == exclude_path:
+                    continue
+            except OSError:
+                pass
+        rel = path.relative_to(root)
+        if any(part in SKIPPED_DIR_NAMES for part in rel.parts):
+            continue
+        if path.suffix.lower() in SKIPPED_SUFFIXES:
+            continue
+        assets[rel.as_posix()] = sha256_bytes(path.read_bytes())
+    if not assets:
+        raise BuildError(f"no asset files found in: {root}")
+    return assets
+
+
+def generate_manifest(assets_dir: Path, manifest_path: Path) -> dict:
+    """Generate a runtime-compatible release-manifest.json from local assets."""
+    assets = collect_asset_hashes(assets_dir, exclude=manifest_path)
+    doc = {"schema": 1, "assets": assets}
+    data = (json.dumps(doc, sort_keys=True, indent=2,
+                       ensure_ascii=False) + "\n").encode("utf-8")
+    _write_atomic(Path(manifest_path), data)
+    written = Path(manifest_path).read_bytes()
+    if written != data:
+        raise BuildError("written manifest readback mismatch")
+    return {
+        "manifest": str(Path(manifest_path).resolve()),
+        "manifest_sha256": sha256_bytes(written),
+        "assets_count": len(assets),
+        "assets": assets,
+    }
+
+
 def _file_mode(data: bytes, suffix: str = "") -> int:
     if suffix == ".sh" or data.startswith(b"#!"):
         return 0o755
@@ -79,7 +131,9 @@ def _collect_optional_tree(root: Path, prefix: str) -> list[tuple[str, Path]]:
 
 def collect_entries(repo_root: Path, blobs_dir: Path | None,
                     bridges_dir: Path | None,
-                    original_init: Path | None = None
+                    original_init: Path | None = None,
+                    python_bin: Path | None = None,
+                    bootstrap_py: Path | None = None
                     ) -> list[tuple[str, Path]]:
     repo_root = Path(repo_root)
     entries: list[tuple[str, Path]] = []
@@ -93,6 +147,16 @@ def collect_entries(repo_root: Path, blobs_dir: Path | None,
         if not orig_path.is_file():
             raise BuildError(f"original-init file not found: {orig_path}")
         entries.append((PACKAGE_PREFIX + "/original-init", orig_path))
+    if python_bin is not None:
+        py_path = Path(python_bin)
+        if not py_path.is_file():
+            raise BuildError(f"python binary not found: {py_path}")
+        entries.append((PACKAGE_PREFIX + "/python", py_path))
+    if bootstrap_py is not None:
+        boot_path = Path(bootstrap_py)
+        if not boot_path.is_file():
+            raise BuildError(f"bootstrap script not found: {boot_path}")
+        entries.append((PACKAGE_PREFIX + "/bml_bootstrap.py", boot_path))
     if blobs_dir is not None:
         entries.extend(_collect_optional_tree(Path(blobs_dir), "device-blobs"))
     if bridges_dir is not None:
@@ -127,15 +191,21 @@ def _add_tar_member(archive: tarfile.TarFile, name: str, data: bytes,
 
 def build_release_bytes(repo_root: Path, blobs_dir: Path | None = None,
                         bridges_dir: Path | None = None,
-                        original_init: Path | None = None
+                        original_init: Path | None = None,
+                        python_bin: Path | None = None,
+                        bootstrap_py: Path | None = None
                         ) -> tuple[bytes, dict[str, str], list[str]]:
-    entries = collect_entries(Path(repo_root), blobs_dir, bridges_dir,
-                              original_init=original_init)
+    entries = collect_entries(
+        Path(repo_root), blobs_dir, bridges_dir,
+        original_init=original_init, python_bin=python_bin,
+        bootstrap_py=bootstrap_py)
     members: list[tuple[str, bytes, int]] = []
     pins: dict[str, str] = {}
     for arcname, path in entries:
         data = path.read_bytes()
-        members.append((arcname, data, _file_mode(data, path.suffix)))
+        mode = (0o755 if arcname == PACKAGE_PREFIX + "/python"
+                else _file_mode(data, path.suffix))
+        members.append((arcname, data, mode))
         rel = arcname
         if rel.startswith(PACKAGE_PREFIX + "/"):
             rel = rel[len(PACKAGE_PREFIX) + 1:]
@@ -287,10 +357,24 @@ def build_parser() -> argparse.ArgumentParser:
                         help="device-local original-init file to pack as "
                              "bml-package/original-init (required by No-PC "
                              "Stage 1 runtime boot verification)")
+    parser.add_argument("--python-bin", default=None,
+                        help="optional ARM64 python binary to pack as "
+                             "bml-package/python (used by local-bootstrap.sh)")
+    parser.add_argument("--bootstrap-py", default=None,
+                        help="optional Stage 2 bootstrap script to pack as "
+                             "bml-package/bml_bootstrap.py (used by local-bootstrap.sh)")
     parser.add_argument("--require-original-init", action="store_true",
                         help="fail closed if --original-init is not supplied")
     parser.add_argument("--verify-double-build", action="store_true",
                         help="build twice and require byte-identical SHA-256 output")
+    parser.add_argument("--assets-dir", default=None,
+                        help="local directory of compiled/collected assets used "
+                             "by --generate-manifest "
+                             "(default: <output-dir>/assets or <repo>/assets)")
+    parser.add_argument("--generate-manifest", default=None, metavar="PATH",
+                        help="generate release-manifest.json with SHA-256 pins "
+                             "for --assets-dir; can run standalone when no "
+                             "release.tar output is requested")
     return parser
 
 
@@ -305,14 +389,54 @@ def main(argv: list[str] | None = None) -> int:
     bridges_dir = Path(args.bridges_dir).resolve() if args.bridges_dir else None
     original_init = (Path(args.original_init).resolve()
                      if args.original_init else None)
+    python_bin = (Path(args.python_bin).resolve()
+                  if args.python_bin else None)
+    bootstrap_py = (Path(args.bootstrap_py).resolve()
+                    if args.bootstrap_py else None)
     if args.require_original_init and original_init is None:
         print("ERROR: --require-original-init set without --original-init",
               file=sys.stderr)
         return 2
+    explicit_output = bool(args.output or args.output_pos or args.out_dir)
+    manifest_result = None
+    if args.generate_manifest:
+        manifest_path = Path(args.generate_manifest).resolve()
+        assets_dir = (Path(args.assets_dir).resolve()
+                      if args.assets_dir else None)
+        if assets_dir is None:
+            candidates = []
+            if explicit_output:
+                candidates.append(_resolve_output(args, repo_root).parent
+                                  / "assets")
+            candidates.append(repo_root / "assets")
+            candidates.append(Path.cwd() / "assets")
+            for candidate in candidates:
+                if candidate.is_dir():
+                    assets_dir = candidate.resolve()
+                    break
+        if assets_dir is None:
+            print("ERROR: --generate-manifest requires --assets-dir or an "
+                  "existing assets directory", file=sys.stderr)
+            return 2
+        try:
+            manifest_result = generate_manifest(assets_dir, manifest_path)
+        except (BuildError, OSError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        if not explicit_output:
+            print(json.dumps({
+                "ok": True,
+                "manifest": manifest_result["manifest"],
+                "manifest_sha256": manifest_result["manifest_sha256"],
+                "assets_count": manifest_result["assets_count"],
+                "assets": manifest_result["assets"],
+            }, indent=2, sort_keys=True))
+            return 0
     output = _resolve_output(args, repo_root)
     try:
         first_bytes, pins, member_names = build_release_bytes(
-            repo_root, blobs_dir, bridges_dir, original_init=original_init)
+            repo_root, blobs_dir, bridges_dir, original_init=original_init,
+            python_bin=python_bin, bootstrap_py=bootstrap_py)
         check = verify_release_bytes(
             first_bytes, require_original_init=args.require_original_init)
         if not check["ok"]:
@@ -322,7 +446,8 @@ def main(argv: list[str] | None = None) -> int:
         double_ok = None
         if args.verify_double_build:
             second_bytes, second_pins, _ = build_release_bytes(
-                repo_root, blobs_dir, bridges_dir, original_init=original_init)
+                repo_root, blobs_dir, bridges_dir, original_init=original_init,
+                python_bin=python_bin, bootstrap_py=bootstrap_py)
             if second_pins != pins:
                 raise BuildError("double build produced different pin sets")
             if second_bytes != first_bytes:
@@ -354,6 +479,10 @@ def main(argv: list[str] | None = None) -> int:
             "double_build_verified": bool(args.verify_double_build),
             "double_build_identical": double_ok,
         }
+        if manifest_result is not None:
+            summary["manifest"] = manifest_result["manifest"]
+            summary["manifest_sha256"] = manifest_result["manifest_sha256"]
+            summary["manifest_assets_count"] = manifest_result["assets_count"]
         print(json.dumps(summary, indent=2, sort_keys=True))
         return 0
     except (BuildError, OSError, ValueError) as exc:

@@ -426,6 +426,8 @@ def collect_local_ledger(system, ko_path, raw_out_path, json_out_path,
                          expected_ko_sha256=LEDGER_KO_SHA256,
                          expected_kernel=EXPECTED_KERNEL_RELEASE,
                          sleep_fn=None):
+    if expected_ko_sha256 is None:
+        expected_ko_sha256 = LEDGER_KO_SHA256
     ko_path = Path(ko_path)
     _require(ko_path.is_file(), "ledger_module_missing")
     module_sha = _file_sha(ko_path)
@@ -711,7 +713,8 @@ def generate_dtb(generator_path, baseline_path, ledger_json, raw_txt,
 def collect_kgsl_and_dtb(system, ko_path, work_dir, generator_path,
                          baseline_path, asset_pins=None, python=None,
                          expected_kernel=EXPECTED_KERNEL_RELEASE,
-                         boot_six_cpus=False, fatal_sig_diag=False):
+                         boot_six_cpus=False, fatal_sig_diag=False,
+                         expected_ko_sha256=None):
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     raw_path = work_dir / "kgsl_v132_raw.txt"
@@ -720,6 +723,7 @@ def collect_kgsl_and_dtb(system, ko_path, work_dir, generator_path,
     dtb_dir = work_dir / "kgsl_dtb"
     ledger = collect_local_ledger(
         system, ko_path, raw_path, ledger_path,
+        expected_ko_sha256=expected_ko_sha256,
         expected_kernel=expected_kernel)
     iomem = snapshot_iomem(system, iomem_path)
     dtb = generate_dtb(

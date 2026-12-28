@@ -139,9 +139,11 @@ def _default_kgsl(env, run_dir):
     asset_pins = env.asset("asset-pins.json")
     if not ko or not generator or not baseline:
         raise RunAbort("release_kgsl_assets_missing")
+    expected_ko_sha256 = env.asset_sha256("ram16g_ro_ledger.ko")
     kgsl_kwargs = {
         "asset_pins": asset_pins,
         "boot_six_cpus": getattr(env, "boot_six_cpus", False),
+        "expected_ko_sha256": expected_ko_sha256,
     }
     if getattr(env, "fatal_sig_diag", False):
         kgsl_kwargs["fatal_sig_diag"] = True
@@ -171,8 +173,13 @@ def _default_kgsl_dry(env):
         "fresh_ledger": "NOT_COLLECTED_READ_ONLY_MODE",
         "module_load_performed": False,
     }
-    ok = checks["ledger_ko_present"] and checks["dtb_generator_present"] \
-        and checks["safe_dtb_present"]
+    expected_ko_sha256 = env.asset_sha256("ram16g_ro_ledger.ko")
+    checks["ledger_ko_sha256_ok"] = (
+        True if expected_ko_sha256 is None
+        else bool(checks["ledger_ko_present"]
+                  and _sha256_file(ko) == expected_ko_sha256))
+    ok = (checks["ledger_ko_present"] and checks["dtb_generator_present"]
+          and checks["safe_dtb_present"] and checks["ledger_ko_sha256_ok"])
     return {"ok": ok, **checks}
 
 
@@ -319,7 +326,8 @@ class Environment:
                  kgsl_fn=None, kgsl_dry_fn=None, initrd_fn=None,
                  backend=None, runtime_check_fn=None, release_check_fn=None,
                  provision_fn=None, out=None, countdown_seconds=5,
-                 release_manifest_sha256=None, runtime_zip=None,
+                 release_manifest_sha256=None, manifest_path=None,
+                 runtime_zip=None,
                  dynload_dir=None, recompute_inputs_fn=None,
                  fixture_check_fn=None, m3_extents_fn=None, diag_obs=False,
                  boot_six_cpus=False, fatal_sig_diag=False):
@@ -349,6 +357,10 @@ class Environment:
         self.out = out
         self.countdown_seconds = int(countdown_seconds)
         self._release_manifest_sha256 = release_manifest_sha256
+        self.manifest_path = (Path(manifest_path)
+                              if manifest_path is not None else None)
+        self._release_manifest_loaded = False
+        self._release_manifest_cache = None
         self.runtime_zip = Path(runtime_zip) if runtime_zip is not None else None
         self.dynload_dir = Path(dynload_dir) if dynload_dir is not None else None
         self._recompute_inputs_fn = recompute_inputs_fn
@@ -384,15 +396,61 @@ class Environment:
                 return candidate
         return None
 
+    def get_release_manifest_path(self):
+        """Return the active manifest path, or None when legacy mode is used."""
+        if self.manifest_path is not None:
+            return self.manifest_path
+        for base in (self.release_dir, self.release_dir / "assets"):
+            for name in ("release-manifest.json", "RELEASE-MANIFEST.json",
+                         "RELEASE.json", "BUILD-MANIFEST.json"):
+                path = base / name
+                if path.is_file():
+                    return path
+        return None
+
     def get_release_manifest_sha256(self):
         if self._release_manifest_sha256 is not None:
             return self._release_manifest_sha256
-        for name in ("RELEASE-MANIFEST.json", "RELEASE.json",
-                     "BUILD-MANIFEST.json"):
-            path = self.release_dir / name
-            if path.is_file():
-                return _sha256_file(path)
+        path = self.get_release_manifest_path()
+        if path is not None and path.is_file():
+            return _sha256_file(path)
         return None
+
+    def load_release_manifest(self):
+        """Load release-manifest.json when present; fail closed if invalid."""
+        if self._release_manifest_loaded:
+            return self._release_manifest_cache
+        if self.manifest_path is not None:
+            path = self.manifest_path
+            if not path.is_file():
+                raise RunAbort("manifest_missing")
+        else:
+            path = self.release_dir / "release-manifest.json"
+            if not path.is_file():
+                assets_cand = self.release_dir / "assets" / "release-manifest.json"
+                path = assets_cand if assets_cand.is_file() else None
+            if path is None:
+                self._release_manifest_loaded = True
+                self._release_manifest_cache = None
+                return None
+        try:
+            manifest = backend_mod.load_release_manifest(path)
+        except backend_mod.ManifestError as exc:
+            raise RunAbort(str(exc))
+        self._release_manifest_loaded = True
+        self._release_manifest_cache = manifest
+        return manifest
+
+    def asset_sha256(self, name):
+        """Return manifest-pinned SHA-256 for an asset, or None in legacy mode."""
+        manifest = self.load_release_manifest()
+        if manifest is None:
+            return None
+        names = [name] if isinstance(name, str) else list(name)
+        try:
+            return backend_mod.manifest_asset_sha256(manifest, names)
+        except backend_mod.ManifestError as exc:
+            raise RunAbort(str(exc))
 
     def current_boot_sha16(self):
         return preflight.current_boot_sha16(self.system)
@@ -446,11 +504,25 @@ class Environment:
         if self._release_check_fn is not None:
             return self._release_check_fn(self)
         checks = {}
+        checks["release_manifest_path"] = (
+            str(self.get_release_manifest_path())
+            if self.get_release_manifest_path() is not None else None)
         release_sha = self.get_release_manifest_sha256()
         checks["release_manifest_sha256"] = release_sha
         checks["release_manifest_ok"] = bool(release_sha
                                              and re.fullmatch("[0-9a-f]{64}",
                                                               release_sha))
+        if checks["release_manifest_ok"]:
+            path = self.get_release_manifest_path()
+            if (path is not None and path.name == "release-manifest.json") \
+                    or (self.manifest_path is not None):
+                try:
+                    manifest = self.load_release_manifest()
+                    checks["release_manifest_assets"] = (
+                        len(manifest["assets"]) if manifest else 0)
+                except RunAbort as exc:
+                    checks["release_manifest_ok"] = False
+                    checks["release_manifest_error"] = str(exc)
         return {"ok": checks["release_manifest_ok"], "checks": checks}
 
     def do_fixture_check(self):
@@ -523,6 +595,8 @@ class Environment:
         return backend_mod.LocalStageCBackend(
             self.system,
             tools_stage_c_dir=stage_c_dir,
+            manifest_path=self.manifest_path,
+            release_dir=self.release_dir,
             wall_fn=self.wall, mono_fn=self.mono,
             sleep_fn=self.system.sleep)
 
@@ -673,6 +747,14 @@ def _approved_inputs(env, run_id, store, common):
     dtb_path = dtb.get("dtb_path") or dtb.get("path")
     initrd_path = (initrd_rep.get("candidate_path")
                    or common["initrd_res"].get("initrd_path"))
+    control_asset = (env.asset("control-progress-linked-page.bin")
+                     or env.asset("control-progress-legacy-page.bin"))
+    control_name = (Path(str(control_asset)).name if control_asset
+                    else "control-progress-linked-page.bin")
+    manifest_path = env.manifest_path
+    if manifest_path is None:
+        candidate = env.release_dir / "release-manifest.json"
+        manifest_path = candidate if candidate.is_file() else None
     return {
         "run_id": run_id,
         "stock_boot_sha16": common["boot_sha16"],
@@ -680,9 +762,12 @@ def _approved_inputs(env, run_id, store, common):
         "stagec_dir": str(run_dir / "stagec-work"),
         "module_path": str(env.asset("stagec_joint.ko") or ""),
         "base_payload_path": str(env.asset("payload.bin") or ""),
-        "control_page_path": str(
-            env.asset("control-progress-linked-page.bin")
-            or env.asset("control-progress-legacy-page.bin") or ""),
+        "control_page_path": str(control_asset or ""),
+        "manifest_path": str(manifest_path) if manifest_path is not None else "",
+        "module_sha256": env.asset_sha256("stagec_joint.ko"),
+        "base_payload_sha256": env.asset_sha256("payload.bin"),
+        "control_page_sha256": env.asset_sha256(
+            [control_name, "control-progress-linked-page.bin"]),
         "dtb_path": dtb_path,
         "initrd_path": initrd_path,
         "tools_stage_c_dir": str(env.tool("stage_c", "build_aux_content.py")
@@ -1038,6 +1123,10 @@ def _run_boot(env, args):
             "module_path": inputs["module_path"],
             "base_payload_path": inputs["base_payload_path"],
             "control_page_path": inputs["control_page_path"],
+            "manifest_path": inputs.get("manifest_path", ""),
+            "module_sha256": inputs.get("module_sha256"),
+            "base_payload_sha256": inputs.get("base_payload_sha256"),
+            "control_page_sha256": inputs.get("control_page_sha256"),
             "dtb_path": inputs["dtb_path"],
             "initrd_path": inputs["initrd_path"],
             "tools_stage_c_dir": inputs["tools_stage_c_dir"],
@@ -1287,6 +1376,10 @@ def build_parser():
     parser.add_argument("--root", default=None,
                         help="controller persistent root (default /data/adb/vivo-native)")
     parser.add_argument("--release-dir", default=None)
+    parser.add_argument("--manifest", default=None,
+                        help="local release-manifest.json path with asset "
+                             "SHA-256 pins (default: release-dir/"
+                             "release-manifest.json when present)")
     parser.add_argument("--carrier", default=None)
     parser.add_argument("--carrier-descriptor", default=None)
     parser.add_argument("--run-id", default=None)
@@ -1328,6 +1421,7 @@ def build_env_from_args(args):
         diag_obs=bool(getattr(args, "diag_obs", False)),
         boot_six_cpus=bool(getattr(args, "boot_six_cpus", False)),
         fatal_sig_diag=bool(getattr(args, "fatal_sig_diag", False)),
+        manifest_path=getattr(args, "manifest", None),
     )
     return env
 
@@ -1344,6 +1438,12 @@ def run_cli(argv=None, env=None):
             env.runs_dir = env.root / "runs"
         if args.release_dir is not None:
             env.release_dir = Path(args.release_dir)
+            env._release_manifest_loaded = False
+            env._release_manifest_cache = None
+        if getattr(args, "manifest", None) is not None:
+            env.manifest_path = Path(args.manifest)
+            env._release_manifest_loaded = False
+            env._release_manifest_cache = None
         if args.carrier is not None:
             env.carrier_path = Path(args.carrier)
         if args.carrier_descriptor is not None:

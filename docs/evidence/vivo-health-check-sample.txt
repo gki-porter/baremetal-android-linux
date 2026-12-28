@@ -1,0 +1,20 @@
+系统体检（只读）
+============================
+运行时间           939.1 s（0d 00h 15m 39s）
+内核版本           6.12.58-android16-6-g0a092cc0037a-abogki521987229-4k
+内存             总 13.67 GiB（14329428 kB） / 可用 11.16 GiB（11705396 kB） / Swap 空闲 4.00 GiB（4194300 kB） / Shmem 0.80 GiB（834488 kB）
+VHP 在线状态       missing
+动态调频状态         tier=SAFE_DYNAMIC, cpu_temp_c=59.2, gpu_temp_c=43.6, bcl_value=0, battery_present=true, mode=shadow, shadow_proposed_tier=SAFE_DYNAMIC
+返回原因           missing
+ZRAM mm_stat   4096 55 4096 0 4096 0 0 0 0
+CPU policy0    max=2496000 cur=1996800
+CPU policy6    max=3129600 cur=3129600
+KGSL GPU       gpuclk=222000000 max=726000000 gpufaults_vec=[0, 0, 0, 0, 0, 0, 0, 0] gpufaults_total=0
+BCL 实时 IRQ     bcl_irq_counts={"bcl-lvl0":0,"bcl-lvl1":0,"bcl-lvl2":0} bcl_irq_status=ok reset_err_code=0
+CMS 电源         cms_psy_present=false
+冷却设备           cooling_count=35 active=[]
+热区绑定           thermal_bindings=82 zones=80
+D3 传感器自启       run/m5-sensors/boot-autostart.json ok
+进程状态           kwin_wayland=运行(9198)；plasmashell=运行(9558)；maliit-keyboard=未运行；fcitx5=运行(9284)；hexagonrpcd=运行(15365)
+主动笔分辨率         event2 /dev/input/event2 ABS_X res=139 ABS_Y res=139
+提示：本工具仅只读采集状态，不执行任何写入或重启操作。

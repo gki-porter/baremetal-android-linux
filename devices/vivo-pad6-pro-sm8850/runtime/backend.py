@@ -28,6 +28,8 @@ STAGEC_NAME = "stagec_joint"
 STAGEC_MODULE_SHA256 = "a64153a29c496a92f86c7718dabe458d5c76039f0a657d8c110671ef3e0ab624"
 STAGEC_BASE_SHA256 = "1888e3ba7b72dbb5235a99004f4acc0a35c708d6549b13b45e68949aff4cee75"
 CONTROL_DIAG_LEGACY_SHA256 = "ca51f916faa0058343323304a3f5bab71ed6709558e8f64abf83aa026aee87d1"
+MANIFEST_FILENAME = "release-manifest.json"
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 ENTRY_CHECKS_OK_RC = 0x5A5A  # 23130
 ROOT_OFFSET = 84 * PAGE
 DIAG_EXTRA_PA = 0xCFC2F000  # 3485990912, ramoops no-map tail scratch page
@@ -75,9 +77,66 @@ class BackendError(RuntimeError):
     pass
 
 
+class ManifestError(ValueError):
+    """Invalid or incomplete local release-manifest.json."""
+
+
 def _require(condition, reason):
     if not condition:
         raise BackendError(reason)
+
+
+def validate_release_manifest(doc):
+    """Validate and normalize a local release-manifest.json document."""
+    if not isinstance(doc, dict):
+        raise ManifestError("manifest_not_object")
+    schema = doc.get("schema", 1)
+    if isinstance(schema, bool) or schema != 1:
+        raise ManifestError("manifest_schema")
+    assets = doc.get("assets")
+    if not isinstance(assets, dict) or not assets:
+        raise ManifestError("manifest_assets_missing")
+    normalized = {}
+    for name, digest in assets.items():
+        if (not isinstance(name, str) or not name or "\x00" in name
+                or name.startswith("/") or "\\" in name
+                or ".." in name.split("/")):
+            raise ManifestError("manifest_asset_name")
+        if not isinstance(digest, str) or not HEX64_RE.fullmatch(digest):
+            raise ManifestError("manifest_asset_sha256:" + name)
+        normalized[name] = digest
+    return {"schema": 1, "assets": normalized}
+
+
+def load_release_manifest(path):
+    """Load and validate a release manifest; raise ManifestError on failure."""
+    path = Path(path)
+    if not path.is_file():
+        raise ManifestError("manifest_missing")
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ManifestError("manifest_invalid_json") from exc
+    return validate_release_manifest(doc)
+
+
+def manifest_asset_sha256(manifest, names):
+    """Look up an asset digest in a validated manifest by exact/base name."""
+    if isinstance(names, str):
+        names = [names]
+    assets = manifest.get("assets") if isinstance(manifest, dict) else None
+    if not isinstance(assets, dict):
+        raise ManifestError("manifest_assets_missing")
+    for name in names:
+        if isinstance(name, str) and name in assets:
+            return assets[name]
+    matches = set()
+    for candidate, digest in assets.items():
+        if isinstance(candidate, str) and candidate.rsplit("/", 1)[-1] in names:
+            matches.add(digest)
+    if len(matches) == 1:
+        return next(iter(matches))
+    raise ManifestError("manifest_asset_missing:" + str(names[0]))
 
 
 def _sha256_file(path):
@@ -133,7 +192,8 @@ class LocalStageCBackend(TransitionBackend):
                  wall_fn=time.time, mono_fn=time.monotonic,
                  sleep_fn=None, python_executable=None,
                  ctl_path=CTL_PATH, dev_node=DEV_NODE,
-                 post_jump_wait=3.5, observe_timeout=150.0):
+                 post_jump_wait=3.5, observe_timeout=150.0,
+                 manifest_path=None, release_dir=None, manifest=None):
         self.system = system
         here = Path(__file__).resolve().parent
         self.tools_stage_c_dir = Path(
@@ -151,6 +211,9 @@ class LocalStageCBackend(TransitionBackend):
         self.dev_node = dev_node
         self.post_jump_wait = post_jump_wait
         self.observe_timeout = observe_timeout
+        self.manifest_path = manifest_path
+        self.release_dir = release_dir
+        self._manifest = manifest
         self.loaded = False
         self.parked = False
         self._quiesce_proof = None
@@ -241,14 +304,120 @@ class LocalStageCBackend(TransitionBackend):
             (tools_work / name).write_bytes(source.read_bytes())
         return tools_work
 
+    def _select_manifest(self, inputs):
+        inputs = inputs or {}
+        if isinstance(inputs.get("release_manifest"), dict):
+            return validate_release_manifest(inputs["release_manifest"]), None
+        manifest_path = inputs.get("manifest_path")
+        if manifest_path:
+            p = Path(manifest_path)
+            return load_release_manifest(p), p
+        if self._manifest is not None:
+            return validate_release_manifest(self._manifest), None
+        if self.manifest_path is not None:
+            p = Path(self.manifest_path)
+            return load_release_manifest(p), p
+        if self.release_dir is not None:
+            for candidate in (
+                    Path(self.release_dir) / MANIFEST_FILENAME,
+                    Path(self.release_dir) / "assets" / MANIFEST_FILENAME):
+                if candidate.is_file():
+                    return load_release_manifest(candidate), candidate
+        return None, None
+
+    def _resolve_asset_hashes(self, inputs, module_path, payload_path,
+                              control_path):
+        """Return expected asset SHA-256 values from manifest or legacy pins."""
+        inputs = inputs or {}
+        current_inputs = (inputs.get("current_inputs")
+                          if isinstance(inputs.get("current_inputs"), dict)
+                          else {})
+        approved_manifest_sha = (
+            inputs.get("release_manifest_sha256")
+            or current_inputs.get("release_manifest_sha256")
+        )
+        approved_module_sha = inputs.get("module_sha256")
+        approved_payload_sha = (
+            inputs.get("payload_sha256")
+            or inputs.get("base_payload_sha256")
+        )
+        approved_control_sha = (
+            inputs.get("control_sha256")
+            or inputs.get("control_page_sha256")
+        )
+        try:
+            manifest, manifest_file = self._select_manifest(inputs)
+            if manifest is None:
+                for asset_path in (module_path, payload_path, control_path):
+                    parent = Path(str(asset_path or "")).parent
+                    for candidate in (
+                            parent / MANIFEST_FILENAME,
+                            parent.parent / MANIFEST_FILENAME):
+                        if candidate.is_file():
+                            manifest = load_release_manifest(candidate)
+                            manifest_file = candidate
+                            break
+                    if manifest is not None:
+                        break
+            if approved_manifest_sha is not None and manifest_file is not None:
+                _require(_sha256_file(manifest_file) == approved_manifest_sha,
+                         "approved_manifest_sha256_mismatch")
+            if manifest is not None:
+                module_sha = manifest_asset_sha256(
+                    manifest, [Path(str(module_path)).name, "stagec_joint.ko"])
+                payload_sha = manifest_asset_sha256(
+                    manifest, [Path(str(payload_path)).name, "payload.bin"])
+                control_sha = manifest_asset_sha256(
+                    manifest, [Path(str(control_path)).name,
+                               "control-progress-linked-page.bin"])
+                if approved_module_sha is not None:
+                    _require(module_sha == approved_module_sha,
+                             "approved_module_sha256_mismatch")
+                if approved_payload_sha is not None:
+                    _require(payload_sha == approved_payload_sha,
+                             "approved_payload_sha256_mismatch")
+                if approved_control_sha is not None:
+                    _require(control_sha == approved_control_sha,
+                             "approved_control_sha256_mismatch")
+                return {
+                    "module_sha256": module_sha,
+                    "payload_sha256": payload_sha,
+                    "control_sha256": control_sha,
+                    "source": "release-manifest",
+                    "manifest": manifest,
+                    "manifest_sha256": (_sha256_file(manifest_file)
+                                        if manifest_file is not None else None),
+                }
+        except ManifestError as exc:
+            raise BackendError(str(exc))
+        if approved_module_sha is not None:
+            _require(STAGEC_MODULE_SHA256 == approved_module_sha,
+                     "approved_module_sha256_mismatch")
+        if approved_payload_sha is not None:
+            _require(STAGEC_BASE_SHA256 == approved_payload_sha,
+                     "approved_payload_sha256_mismatch")
+        if approved_control_sha is not None:
+            _require(CONTROL_DIAG_LEGACY_SHA256 == approved_control_sha,
+                     "approved_control_sha256_mismatch")
+        return {
+            "module_sha256": STAGEC_MODULE_SHA256,
+            "payload_sha256": STAGEC_BASE_SHA256,
+            "control_sha256": CONTROL_DIAG_LEGACY_SHA256,
+            "source": "legacy-pinned",
+            "manifest": None,
+            "manifest_sha256": None,
+        }
+
     def _new_report(self, inputs, expected_boot):
         return {
             "scope": "local Stage C preparation (one-way transition backend)",
             "route": "android-local",
             "run_id": inputs.get("run_id"),
             "module_build": "local-pinned",
-            "module_sha256": STAGEC_MODULE_SHA256,
-            "control_sha256": CONTROL_DIAG_LEGACY_SHA256,
+            "module_sha256": ((inputs or {}).get("module_sha256")
+                              or STAGEC_MODULE_SHA256),
+            "control_sha256": ((inputs or {}).get("control_page_sha256")
+                               or CONTROL_DIAG_LEGACY_SHA256),
             "control_role": "diagnostic",
             "control_variant": "diagnostic-legacy-linked",
             "native_transition": False,
@@ -331,14 +500,22 @@ class LocalStageCBackend(TransitionBackend):
         control_path = Path(inputs.get("control_page_path") or self.control_page_path)
         dtb_path = Path(inputs.get("dtb_path") or self.dtb_path)
         initrd_path = Path(inputs.get("initrd_path") or self.initrd_path)
+        pins = self._resolve_asset_hashes(
+            inputs, module_path, payload_path, control_path)
+        report["module_sha256"] = pins["module_sha256"]
+        report["control_sha256"] = pins["control_sha256"]
+        report["asset_pin_source"] = pins["source"]
+        report["module_build"] = (
+            "local-manifest" if pins["manifest"] is not None
+            else "local-pinned")
         _require(module_path.is_file(), "stagec_module_missing")
-        _require(_sha256_file(module_path) == STAGEC_MODULE_SHA256,
+        _require(_sha256_file(module_path) == pins["module_sha256"],
                  "stagec_module_sha256_mismatch")
         _require(payload_path.is_file(), "stagec_base_payload_missing")
-        _require(_sha256_file(payload_path) == STAGEC_BASE_SHA256,
+        _require(_sha256_file(payload_path) == pins["payload_sha256"],
                  "stagec_base_payload_sha256_mismatch")
         _require(control_path.is_file(), "stagec_control_page_missing")
-        _require(_sha256_file(control_path) == CONTROL_DIAG_LEGACY_SHA256,
+        _require(_sha256_file(control_path) == pins["control_sha256"],
                  "stagec_control_page_sha256_mismatch")
         _require(dtb_path.is_file() and 0 < dtb_path.stat().st_size <= 929792,
                  "stagec_dtb_invalid")
@@ -424,7 +601,7 @@ class LocalStageCBackend(TransitionBackend):
         self._step(report, "generate-content", generate_content)
 
         report["control_used"] = str(control_path)
-        report["control_sha256"] = CONTROL_DIAG_LEGACY_SHA256
+        report["control_sha256"] = pins["control_sha256"]
         image_path = stagec_dir / "payload.bin"
 
         def splice():
@@ -461,7 +638,7 @@ class LocalStageCBackend(TransitionBackend):
                 ["--payload", str(image_path), "--aux", spans["aux"],
                  "--mair", hex(regs["mair"]), "--tcr", hex(regs["tcr"]),
                  "--sctlr", hex(regs["sctlr"]),
-                 "--control-sha", CONTROL_DIAG_LEGACY_SHA256,
+                "--control-sha", pins["control_sha256"],
                  "--out", str(out_path)],
                 tools_work, timeout=300)
             _require(rc == 0, "stagec_host_entry_emulation_failed")
@@ -555,7 +732,7 @@ class LocalStageCBackend(TransitionBackend):
                 ["--rawwith-base", str(aux84_path), "--aux", spans["aux"],
                  "--mair", hex(regs["mair"]), "--tcr", hex(regs["tcr"]),
                  "--sctlr", hex(regs["sctlr"]),
-                 "--control-sha", CONTROL_DIAG_LEGACY_SHA256,
+                "--control-sha", pins["control_sha256"],
                  "--out", str(out_path)],
                 tools_work, timeout=300)
             _require(rc == 0, "stagec_device_entry_emulation_failed")
@@ -907,6 +1084,19 @@ class LocalStageCBackend(TransitionBackend):
         report = self._new_report(transaction, expected_boot)
         inputs = dict(transaction)
         inputs.setdefault("stock_boot_sha16", expected_boot)
+        pins = self._resolve_asset_hashes(
+            inputs,
+            Path(str(inputs.get("module_path") or self.module_path or "")),
+            Path(str(inputs.get("base_payload_path")
+                     or self.base_payload_path or "")),
+            Path(str(inputs.get("control_page_path")
+                     or self.control_page_path or "")))
+        report["module_sha256"] = pins["module_sha256"]
+        report["control_sha256"] = pins["control_sha256"]
+        report["asset_pin_source"] = pins["source"]
+        report["module_build"] = (
+            "local-manifest" if pins["manifest"] is not None
+            else "local-pinned")
         success = False
         returned_outcome = None
         try:
@@ -948,7 +1138,7 @@ class LocalStageCBackend(TransitionBackend):
                     "inflight_final": inflight_final,
                     "inflight_polls": inflight_polls,
                     "inflight_zero": inflight_zero,
-                    "control_sha256": CONTROL_DIAG_LEGACY_SHA256,
+                    "control_sha256": pins["control_sha256"],
                 }
                 receipt_path = Path(run_dir) / "handoff-precycle.json"
                 receipts.atomic_write_json(receipt_path, precycle)

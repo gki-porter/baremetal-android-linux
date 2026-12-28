@@ -1,0 +1,29 @@
+{
+  "attempt": "<redacted>",
+  "boot_sha16": "<redacted>",
+  "clean": true,
+  "detached_loop_device": null,
+  "dm_cleanup_rc": null,
+  "live_test_passed": false,
+  "m3_cleanup_rc": null,
+  "phase": "pre_original_safe_return",
+  "pre_return_verification": {
+    "loop_detached": false,
+    "original_home_restored": true,
+    "owned_mounts_gone": true,
+    "persistent_ext4": true,
+    "same_boot": true,
+    "services_stopped": true,
+    "zram_clean": true
+  },
+  "reason": "stage2_failure",
+  "schema": 1,
+  "uptime_monotonic": 289.87,
+  "zram": {
+    "active": false,
+    "ok": true,
+    "owned": false,
+    "reset": false,
+    "status": "not_configured"
+  }
+}

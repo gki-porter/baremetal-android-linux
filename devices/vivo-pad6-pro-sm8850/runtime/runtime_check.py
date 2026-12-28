@@ -26,7 +26,13 @@ def runtime_inventory(zip_path, dynload_dir=None):
     if not zip_path.is_file():
         raise FileNotFoundError("python314.zip missing")
     modules = set()
-    with zipfile.ZipFile(zip_path, "r", metadata_encoding="ascii") as archive:
+    # metadata_encoding was added in Python 3.11.  Keep Python 3.10 working
+    # by falling back to the default name decoder when it is unsupported.
+    try:
+        archive = zipfile.ZipFile(zip_path, "r", metadata_encoding="ascii")
+    except TypeError:
+        archive = zipfile.ZipFile(zip_path, "r")
+    with archive:
         for name in archive.namelist():
             if not name or name.endswith("/"):
                 continue

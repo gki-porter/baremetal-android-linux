@@ -14,7 +14,7 @@
 | **Adreno 840 GPU 与硬解视频** | 已验证 | 原厂 `KGSL/GMU` → **Mesa Turnip（Vulkan 1.4）** → **Zink OpenGL/EGL** 硬件加速（实测 WebGL 86% 负载 0 故障）+ 原生 Wayland **1080p 硬件视频解码播放**（`mpv`） | L3 / L4 |
 | **物理内存与 ZRAM** | 已验证 | 从 8.11 GiB 基线通过 `/proc/iomem` 严格校验的 KGSL 动态释放（`tier2_8c`）+ `vhp.ko`（+640 MiB Movable 热插拔）提升至 **~13.67 GiB Linux 可管理物理内存** + **4 GiB ZRAM**（实测 9.43 GiB 并发驻留 0 错误） | L3 |
 | **UFS 持久化与独立数据盘** | 已验证 | 原生 7-LUN UFS 与 EROFS/APEX 动态库执行；**16 GiB 持久 ext4 Home** + 已验证 **128 GiB 独立数据盘**（`/root/data`，约 125.4 GiB 可用）；绝不挂载安卓 FBE 加密区 | L3 |
-| **THP2 多点触控** | 已验证 | 零依赖独立 AArch64 桥接（`vts_thp_uinput`），mmap Novatek NT36536 **60×40 原始电容矩阵**，5×5 亚像素质心 **120 FPS** 注入 `/dev/uinput` + modeset 后 TDDI SRAM 重载 | L4 |
+| **THP2 触控（单指 120 FPS）** | 已验证（单指） | 零依赖独立 AArch64 桥接（`vts_thp_uinput`），mmap Novatek NT36536 **60×40 原始电容矩阵**，5×5 亚像素质心 **120 FPS** 注入 `/dev/uinput` + modeset 后 TDDI SRAM 重载；当前公开实现通过 5 槽位 MT Type-B 接口上报单指（`ABS_MT_SLOT 0`），多指连通域/双指缩放列入路线图 | L4（单指） |
 | **主动笔（`vivo_ts_pen`）** | 就绪 | `EVIOCSABS` 写入 `ABS_X`/`ABS_Y` `resolution=139 units/mm` 解除 `libinput` 丢弃（压感/倾斜待实体笔 L4 实测） | L2 |
 | **六扬声器立体声外放** | 已验证 | 原厂 `ADSP` + `pd-mapper` + `SPF/APM` + `AGM` + **6 颗 NXP TFA986x SmartPA** 接入 PipeWire/WirePlumber | L4 |
 | **双通道麦克风采集** | 已验证 | 原厂 **WCD939x** 18 项混音控制按需 PipeWire FIFO/AGM 桥接；零空载 CPU 事件过滤已实机热修验证（`0.0%` CPU）并永久合入 `FIX738` | L3 |

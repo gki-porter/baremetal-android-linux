@@ -2,7 +2,7 @@
 
 > **把现代锁 Bootloader 安卓旗舰变成一台真正的裸机原生 Linux 电脑——非虚拟机、非 Termux、不解 BL、不刷启动分区，直接复用原厂驱动跑满血 KDE Plasma 6！**
 
-**独立原生 Linux 6.12 内核 · 复用原厂驱动（3.8K 120Hz / Adreno 840 / 六扬声器 / Wi-Fi / 8M 蓝牙 / 传感器） · Bootloader 保持绿锁 · 拔线一键本地起跳与安全返航**
+**独立原生 Linux 6.12 内核 · 复用原厂驱动（3.8K 120Hz / Adreno 840 / 六扬声器 / Wi-Fi / 8M 蓝牙 / 传感器） · 全程无需解除 Bootloader 锁（保持绿锁） · 仅需临时 / 运行时 Root（`su`） · 拔线一键本地起跳与安全返航**
 
 [English](README.md) | [简体中文](README_zh.md)
 
@@ -33,7 +33,8 @@
 | **芯片 / GPU** | **高通骁龙 8 至尊版 Gen 5（`SM8850`）** / **Adreno 840v2** |
 | **实测安卓版本** | **Android 16** — `DPD2540_A_16.0.13.3.W10`（`BP2A.250605.031.A3`） |
 | **实测原厂内核** | `6.12.58-android16-6-g0a092cc0037a-abogki521987229-4k`（Android 16 GKI，4 KiB 页） |
-| **Bootloader 状态** | **保持锁定**（`flash.locked=1`、`Verified Boot: green`、`SELinux: Enforcing`） |
+| **Bootloader 状态** | **全程保持锁定，无需解除 BL 锁**（`flash.locked=1`、`Verified Boot: green`、`SELinux: Enforcing`，零启动分区刷写） |
+| **Root 前置说明** | **仅需原厂安卓下的临时 / 运行时 Root 权限（`su`）——无需解锁 Bootloader**（本仓库不含任何提权或解锁工具，详见 [SECURITY.md](SECURITY.md)） |
 | **其他版本 / 其他机型** | 同机型不同 OTA 版本 → 用 `tools/ota_calibrate/` 重校准即可（原生 Linux 侧 90%+ 复用）；其他高通 GKI 6.x 设备（`SM8850`/`SM8750`/`SM8650`/`SM8550`）→ 参照 `devices/_template-qcom-gki/` 与 [移植指南](docs/PORTING_GUIDE_zh.md) |
 
 ---
@@ -94,7 +95,7 @@
 | **Adreno 840 GPU 与硬解视频** | 打通原厂 `KGSL/GMU` → **Mesa Turnip（Vulkan 1.4）** → **Zink OpenGL/EGL** 全链路硬件加速；实测本机 Wayland 窗口 **1080p 硬件视频解码播放**（`mpv`） | L3 / L4 |
 | **物理内存深度回收** | 从 8.11 GiB 保守基线通过 `/proc/iomem` 严格校验的 KGSL 动态释放（`tier2_8c`）+ `vhp.ko`（+640 MiB Movable 热插拔）提升至 **~13.67 GiB Linux 可管理物理内存** + **4 GiB ZRAM**（实测 9.43 GiB 并发驻留 0 错误） | L3 |
 | **UFS 持久化与独立数据盘** | 原生 7-LUN UFS 与 EROFS/APEX 动态库执行；**16 GiB 持久 ext4 Home**（跨 Linux→Android→Linux 哈希一致）+ 已验证 **128 GiB 独立数据盘**（`/root/data`，可用 ~125.4 GiB）；绝不挂载安卓 FBE 加密区 | L3 |
-| **THP2 触控与主动笔** | 零依赖独立 AArch64 桥接程序（`vts_thp_uinput`），mmap Novatek NT36536 **60×40 原始电容差分矩阵**，5×5 亚像素质心 **120 FPS** 注入 `/dev/uinput`，并解决 modeset 后 TDDI SRAM 重载顺序；主动笔 `EVIOCSABS` 分辨率修复（`139 units/mm`） | 触控：L4<br>主动笔：L2 |
+| **THP2 触控与主动笔** | 零依赖独立 AArch64 桥接程序（`vts_thp_uinput`），mmap Novatek NT36536 **60×40 原始电容差分矩阵**，5×5 亚像素质心 **120 FPS** 注入 `/dev/uinput`，并解决 modeset 后 TDDI SRAM 重载顺序（当前公开 C 源码通过 `ABS_MT_SLOT 0` 上报单指触控，多指连通域列入路线图）；主动笔 `EVIOCSABS` 分辨率修复（`139 units/mm`） | 触控：L4（单指）<br>主动笔：L2 |
 | **六扬声器与双麦音频** | 复用原厂 `ADSP` + `pd-mapper` + `SPF/APM` + `AGM` + **6 颗 NXP TFA986x SmartPA** 立体声外放与 **WCD939x 双麦**采集，接入 **PipeWire / WirePlumber** 并实现事件过滤按需零空载 CPU 桥接 | 扬声器：L4<br>双麦采集：L3 |
 | **无线网络与蓝牙外设** | 复用原厂 **WCN7750 Wi-Fi** 与 **8 Mbaud 蓝牙 UART**（`bt_8m_linux_attach`），实机验证蓝牙键盘、蓝牙鼠标 HID 与 A2DP 蓝牙耳机 | L4 |
 | **传感器、温控与电源管理** | **Hexagon FastRPC（`hexagonrpcd`）** D3 光感（`lux`）与加速度计（自动旋转/自动亮度）；**35 冷却设备 / 82 热区 / 6 路 BCL 中断 / 8 路 GPU fault** 全量遥测；`SAFE_DYNAMIC`（`2.496/3.13 GHz`、`GPU 726 MHz`）↔ `THERMAL_COOL` 主动降频（CPU ≥75°C / GPU ≥65°C 主动降档、82°C 预警、93°C 临界返航、电池 55°C 保护）；实测 `s2idle` 唤醒（244 ms PMIC 唤醒）与统一 `CLOCK_MONOTONIC` 电源键状态机 | 温控/传感：L3/L4<br>`FIX738` 电源/返航：L1 |
@@ -135,16 +136,16 @@
 为了对开源社区完全诚实、可追溯，明确区分以下三层范围：
 
 1. **参考机实机已验证成果**：上表中标注为 **L4 / L3 / L2** 的各项能力均已在锁 Bootloader 的 **vivo Pad6 Pro（`PA2671` / `DPD2540` / `SM8850` / Linux `6.12.58` GKI）** 上实机验证；标注为 **L1** 的最新 `FIX738` 电源键统一时钟域与手动返航清理改进已完成离线单测，正待实机长测闭环。
-2. **本开源仓库直接交付的完整工程代码与构建器（`v0.2.0-preview`）**：
-   - **设备无关核心层（`core/`）**：零依赖 `device.yaml` 校验器、四门禁/存储/initrd/回执编排器、统一 `CLOCK_MONOTONIC` 电源键管理、触摸防误触、主动温控与动态调频守护、零空载 CPU PipeWire 麦克风桥接、安全返航清理引擎、只读系统体检与主动笔分辨率修复。
+2. **本开源仓库直接交付的完整核心源码与工具链（`v0.3.0-preview`）**：
+   - **核心内核交接与内存模块源码（`kernel/`，GPL-2.0）**：`stagec_joint/`（Stage C 内存热切内核模块）、`ram16g_ro_ledger/`（物理内存只读账本与四门禁报告模块）、`vhp/`（Movable 物理内存热插拔回收模块）及 `stagec_payload/`（`payload.bin` 与 `control-progress-linked-page.bin` 的 C/ARM64 汇编/Python 生成器源码），均附 `Makefile` 与双语编译文档（[kernel/README_zh.md](kernel/README_zh.md)）。
+   - **设备无关核心层与 Stage 1 引导脚本（`core/`）**：零依赖 `device.yaml` 校验器、四门禁/存储/initrd/回执编排器、脱敏后的 `core/initrd/original-init` 与 `core/initrd/local-bootstrap.sh`、统一 `CLOCK_MONOTONIC` 电源键管理、触摸防误触、主动温控与动态调频守护、零空载 CPU PipeWire 麦克风桥接、安全返航清理引擎、只读系统体检与主动笔分辨率修复。
    - **开源硬件桥接 C 源码（`bridges/`）**：`touch/vts_thp_uinput.c`、`touch/nvt_diff_uinput.c`、`display/libdrm_duallm_kde.c` 及交叉编译 `Makefile`（支持 `CROSS_COMPILE=aarch64-linux-gnu-` 一键编译）。
-   - **完整参考机型与 No-PC 本地运行时（`devices/vivo-pad6-pro-sm8850/`）**：`device.yaml`、完整脱敏的 No-PC Stage C / KGSL 本地运行时（`runtime/backend.py`、`runtime/main.py`、`runtime/vivo-nopc-boot`、`runtime/tools/kgsl/`、`runtime/tools/stage_c/`）、`boot-linux.sh`，以及电脑端部署脚本（`deploy-from-pc.py` 自动部署完整运行时与 `vivo-nopc-boot`，支持 `--package` 与 `--rootfs` 校验推送），并附通用新机型模板（`devices/_template-qcom-gki/`）。
-   - **可复现本地构建与跨设备工具（`tools/`）**：确定性本地发布包组装器（`tools/release_builder/build_release_tar.py`，支持 `--original-init`、`--require-original-init` 与 `--verify-double-build` 双构建逐字节校验）、纯净零隐私 Alpine/Debian ARM64 KDE Plasma 6 根文件系统构建脚本（`tools/rootfs_builder/build_kde_rootfs.sh`）、只读固件提取脚本（`tools/blob_extractor/`）、OTA 基线校准工具（`tools/ota_calibrate/`）、`pstore` 崩溃解码工具（`tools/diagnostics/decode_pstore.py`），以及全量离线单测与隐私/闭源合规扫描 CI 套件（`tests/`）。
+   - **完整参考机型与动态校验 No-PC 运行时（`devices/vivo-pad6-pro-sm8850/`）**：`device.yaml`、完整脱敏的 No-PC Stage C / KGSL 本地运行时（支持通过本地 `release-manifest.json` / `--manifest` 动态校验第三方自编译 `.ko`/payload，不再写死个人哈希）、`boot-linux.sh` 与电脑端部署脚本 `deploy-from-pc.py`，并附通用新机型模板（`devices/_template-qcom-gki/`）。
+   - **可复现本地构建、M3 初始化与实机证据（`tools/`、`docs/evidence/`）**：确定性 `release.tar` + `release-manifest.json` 组装器（`tools/release_builder/build_release_tar.py`）、M3 持久盘元数据初始化工具（`tools/m3_init/init_m3_storage.py`）、纯净零隐私 KDE Plasma 6 根文件系统构建脚本（`tools/rootfs_builder/build_kde_rootfs.sh`）、只读固件提取脚本、OTA 校准工具、`pstore` 崩溃解码器、脱敏实机运行证据日志（`docs/evidence/`），以及 **Python 3.10 / 3.11 / 3.12 全覆盖 100/100 单测与合规门禁**。
 3. **实机热切前所需的用户侧本机前置条件（不随仓库分发）**：
-   - 用户自主拥有的合法 root 环境（`su` / KernelSU / Magisk——**本仓库不含任何提权或绕过安全启动代码**，详见 [SECURITY.md](SECURITY.md)）；
-   - 平板端可用的 Android Python 3 运行时（例如 `/data/adb/vivo-native/runtime/usr/bin/python3` 或系统 `python3`），用于在设备本地执行 `--provision-carrier`、`--stage-only` 与 `--boot`；
-   - 通过 `tools/blob_extractor/extract_device_blobs.sh` 在用户自己设备上只读提取的原厂固件，以及放置在 `/data/adb/vivo-native/releases/current/` 下与目标 Android 16 `6.12.58` 版本匹配的本地 M3 元数据与 Stage C/initrd 资产（`manifest.json`、`bounded-view.json`、`m3-verify.json`、`daily-initrd-template.cpio.gz` / `initrd-m3-ext4.cpio.gz`、`local-bootstrap.sh`、`original-init` 及对应签名校验资产）；
-   - 在用户自己电脑上由上述脚本编译/生成的硬件桥二进制（`make -C bridges`）、纯净 KDE Plasma 6 根文件系统镜像（`tools/rootfs_builder/build_kde_rootfs.sh`）与本地发布包 `release.tar`（`tools/release_builder/build_release_tar.py --original-init <path> --require-original-init`）。
+   - 用户自主拥有的**原厂安卓临时 / 现有运行时 Root 权限（`su`）——全程无需解除 Bootloader 锁**（保持 `flash.locked=1` 绿锁；**本仓库不含任何提权或解锁工具**，详见 [SECURITY.md](SECURITY.md)）；
+   - 平板端可用的 Android Python 3 运行时（例如 `/data/adb/vivo-native/bin/python` 或 `/usr/bin/python3`），用于在设备本地执行 `--provision-carrier`、`--stage-only` 与 `--boot`；
+   - 在用户自己电脑上基于 Android 16 GKI `6.12.58` 头文件编译出的 `kernel/` 模块与载荷（配合生成的 `release-manifest.json`）、交叉编译的 `bridges/`、本机只读提取的原厂固件（`tools/blob_extractor/extract_device_blobs.sh`）、本地初始化的 M3 元数据（`tools/m3_init/init_m3_storage.py`）与纯净 KDE 根文件系统镜像（`tools/rootfs_builder/build_kde_rootfs.sh`）。
 
 ---
 
@@ -166,12 +167,14 @@ make -C bridges CROSS_COMPILE=aarch64-linux-gnu-
 sh tools/rootfs_builder/build_kde_rootfs.sh --dry-run
 sudo sh tools/rootfs_builder/build_kde_rootfs.sh --output ./out/kde-rootfs.img
 
-# 第 3 步：在本地组装确定性、全员 SHA-256 锁定的 release.tar（传入本机 original-init）：
+# 第 3 步：在本地组装确定性、全员 SHA-256 锁定的 release.tar + 动态 release-manifest.json：
 python3 tools/release_builder/build_release_tar.py \
   --out ./out/release.tar \
-  --original-init /path/to/your-original-init \
+  --original-init ./core/initrd/original-init \
   --require-original-init \
   --bridges-dir ./bridges/build \
+  --assets-dir ./out/kernel-assets \
+  --generate-manifest ./out/release-manifest.json \
   --verify-double-build
 
 # 第 4 步：预览部署计划（零设备写入），就绪前置后部署至同款同版本平板：
@@ -201,8 +204,10 @@ cp -r devices/_template-qcom-gki devices/<vendor>-<model>-<soc>
 | 架构与安全设计 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | [docs/ARCHITECTURE_zh.md](docs/ARCHITECTURE_zh.md) |
 | **跨设备与安卓 OTA 移植指南** | [docs/PORTING_GUIDE.md](docs/PORTING_GUIDE.md) | [docs/PORTING_GUIDE_zh.md](docs/PORTING_GUIDE_zh.md) |
 | 硬件支持矩阵 | [docs/HARDWARE_MATRIX.md](docs/HARDWARE_MATRIX.md) | [docs/HARDWARE_MATRIX_zh.md](docs/HARDWARE_MATRIX_zh.md) |
+| 核心内核交接与内存模块源码（GPL-2.0） | [kernel/README.md](kernel/README.md) | [kernel/README_zh.md](kernel/README_zh.md) |
 | 开源硬件桥接源码（THP2 与 Quad-LM） | [bridges/README.md](bridges/README.md) | [bridges/README_zh.md](bridges/README_zh.md) |
 | 纯净 KDE 根文件系统构建指南 | [tools/rootfs_builder/README.md](tools/rootfs_builder/README.md) | [tools/rootfs_builder/README_zh.md](tools/rootfs_builder/README_zh.md) |
+| 实机脱敏原始运行日志证据 | [docs/evidence/README.md](docs/evidence/README.md) | [docs/evidence/README.md](docs/evidence/README.md) |
 | 常见问题与已知限制 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | [docs/TROUBLESHOOTING_zh.md](docs/TROUBLESHOOTING_zh.md) |
 | 开发路线图（开机动画、极速切换等） | [docs/ROADMAP.md](docs/ROADMAP.md) | [docs/ROADMAP_zh.md](docs/ROADMAP_zh.md) |
 | 贡献指南 | [CONTRIBUTING.md](CONTRIBUTING.md) | [CONTRIBUTING_zh.md](CONTRIBUTING_zh.md) |

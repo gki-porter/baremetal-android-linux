@@ -1,0 +1,1088 @@
+#!/bin/sh
+( sleep 86400; echo "BML_INIT WATCHDOG_REBOOT" > /dev/pmsg0 2>/dev/null || true; reboot -f ) &
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+SKIP_UFS=1
+exec >> /probe.log 2>&1
+
+pmsg_step() {
+    read su _ign < /proc/uptime 2>/dev/null || su=0
+    echo "BML_INIT UFS_STEP=$1 up=$su" > /dev/pmsg0 2>/dev/null || true
+}
+
+emit_sysfs_diag_snapshot() {
+    diag_label=$1
+    rpmh_cam_drv=$(readlink -f /sys/bus/platform/devices/9545000.rsc/driver 2>/dev/null || true)
+    rpmh_cam_drv=${rpmh_cam_drv##*/}
+    qnoc_mcv_drv=$(readlink -f /sys/bus/platform/devices/soc:interconnect@1/driver 2>/dev/null || true)
+    qnoc_mcv_drv=${qnoc_mcv_drv##*/}
+    qnoc_1780_drv=$(readlink -f /sys/bus/platform/devices/1780000.interconnect/driver 2>/dev/null || true)
+    qnoc_1780_drv=${qnoc_1780_drv##*/}
+    qnoc_3110_drv=$(readlink -f /sys/bus/platform/devices/31100000.interconnect/driver 2>/dev/null || true)
+    qnoc_3110_drv=${qnoc_3110_drv##*/}
+    smmu_d=$(readlink -f /sys/bus/platform/devices/15000000.apps-smmu/driver 2>/dev/null || true)
+    smmu_d=${smmu_d##*/}
+    ufshc_d=$(readlink -f /sys/bus/platform/devices/1d84000.ufshc/driver 2>/dev/null || true)
+    ufshc_d=${ufshc_d##*/}
+    ssusb_d=$(readlink -f /sys/bus/platform/devices/a600000.ssusb/driver 2>/dev/null || true)
+    ssusb_d=${ssusb_d##*/}
+    scsi_devs=$(ls /sys/class/scsi_device 2>/dev/null | tr '\n' ',' | sed 's/,$//')
+    block_names=$(ls /sys/block 2>/dev/null | grep '^sd' | tr '\n' ',' | sed 's/,$//')
+    echo "BML_INIT UFS_POST_SYSFS label=$diag_label rpmh_cam=${rpmh_cam_drv:-none} qnoc_mcv=${qnoc_mcv_drv:-none} qnoc_1780=${qnoc_1780_drv:-none} qnoc_3110=${qnoc_3110_drv:-none} smmu=${smmu_d:-none} ufshc=${ufshc_d:-none} ssusb=${ssusb_d:-none} scsi_devs=${scsi_devs:-none} block_names=${block_names:-none}" > /dev/pmsg0 2>/dev/null || true
+    mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
+    if test -r /sys/kernel/debug/devices_deferred; then
+        grep -E '9545000|interconnect@1|1780000|31100000|apps-smmu|ufshc|ufsphy|ssusb' /sys/kernel/debug/devices_deferred 2>/dev/null | head -n 16 | while IFS= read -r dl; do
+            echo "BML_INIT DEFERRED label=$diag_label line=$dl" > /dev/pmsg0 2>/dev/null || true
+        done
+    fi
+}
+
+super_ro_read_probe() {
+    if test "${SKIP_UFS:-0}" = 1; then
+        echo "BML_INIT SKIP_UFS_POST_READ_FN fn=super_ro_read_probe up=$(cut -d' ' -f1 /proc/uptime)" > /dev/pmsg0 2>/dev/null || true
+        return 0
+    fi
+    ro_label=$1
+    ro_skip=$2
+    read ro_up ro_idle < /proc/uptime || ro_up=0
+    super_sys=
+    for part in /sys/block/sd*/sd*; do
+        test -r "$part/uevent" || continue
+        if grep -Fxq 'PARTNAME=super' "$part/uevent" 2>/dev/null; then
+            super_sys=$part
+            break
+        fi
+    done
+    if test -z "$super_sys" || test ! -r "$super_sys/dev"; then
+        echo "BML_INIT SUPER_RO_READ label=$ro_label up=$ro_up status=super_not_found skip=$ro_skip" > /dev/pmsg0 2>/dev/null || true
+        return 0
+    fi
+    super_name=${super_sys##*/}
+    IFS=: read b_maj b_min < "$super_sys/dev"
+    if test ! -b /dev/super_ro; then
+        rm -f /dev/super_ro 2>/dev/null || true
+        mknod -m 400 /dev/super_ro b "$b_maj" "$b_min" 2>/dev/null || {
+            echo "BML_INIT SUPER_RO_READ label=$ro_label up=$ro_up status=mknod_failed dev=$b_maj:$b_min" > /dev/pmsg0 2>/dev/null || true
+            return 0
+        }
+    fi
+    blockdev --setro /dev/super_ro 2>/dev/null || true
+    ro_flag=$(blockdev --getro /dev/super_ro 2>/dev/null || echo 0)
+    if test "$ro_flag" != 1; then
+        echo "BML_INIT SUPER_RO_READ label=$ro_label up=$ro_up status=ro_lock_failed ro=$ro_flag" > /dev/pmsg0 2>/dev/null || true
+        return 0
+    fi
+    blockdev --flushbufs /dev/super_ro 2>/dev/null || true
+    stat_b=$(awk '{print $1":"$3}' "$super_sys/stat" 2>/dev/null || echo na)
+    irq_b=$(awk '/ufshcd/{s=0; for(i=2;i<=9;i++) s+=$i; print s; exit}' /proc/interrupts 2>/dev/null || echo na)
+    [ "$ro_label" = after-ufs ] && pmsg_step super-dd-begin
+    blk_sha=$(dd if=/dev/super_ro bs=4096 skip="$ro_skip" count=1 2>/dev/null | sha256sum 2>/dev/null | awk '{print $1}')
+    head16=$(dd if=/dev/super_ro bs=16 skip=$((ro_skip * 256)) count=1 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n')
+    [ "$ro_label" = after-ufs ] && pmsg_step super-dd-end
+    stat_a=$(awk '{print $1":"$3}' "$super_sys/stat" 2>/dev/null || echo na)
+    irq_a=$(awk '/ufshcd/{s=0; for(i=2;i<=9;i++) s+=$i; print s; exit}' /proc/interrupts 2>/dev/null || echo na)
+    read ro_up_end ro_idle_end < /proc/uptime || ro_up_end=$ro_up
+    echo "BML_INIT SUPER_RO_READ label=$ro_label up=$ro_up up_end=$ro_up_end part=$super_name dev=$b_maj:$b_min ro=$ro_flag skip=$ro_skip bytes=4096 sha256=${blk_sha:-none} head16=${head16:-none} stat_before=$stat_b stat_after=$stat_a ufs_irq_before=$irq_b ufs_irq_after=$irq_a" > /dev/pmsg0 2>/dev/null || true
+}
+
+erofs_ro_mount_probe() {
+    if test "${SKIP_UFS:-0}" = 1; then
+        echo "BML_INIT SKIP_UFS_POST_READ_FN fn=erofs_ro_mount_probe up=$(cut -d' ' -f1 /proc/uptime)" > /dev/pmsg0 2>/dev/null || true
+        return 0
+    fi
+    e_label=$1
+    e_part=$2
+    e_loop=$3
+    e_off=$4
+    e_file=$5
+    read e_up e_idle < /proc/uptime || e_up=0
+    super_sys=
+    for part in /sys/block/sd*/sd*; do
+        test -r "$part/uevent" || continue
+        if grep -Fxq 'PARTNAME=super' "$part/uevent" 2>/dev/null; then
+            super_sys=$part
+            break
+        fi
+    done
+    if test -z "$super_sys" || test ! -b /dev/super_ro; then
+        echo "BML_INIT EROFS_RO_MOUNT label=$e_label up=$e_up part=$e_part status=super_ro_missing" > /dev/pmsg0 2>/dev/null || true
+        return 0
+    fi
+    blockdev --setro /dev/super_ro 2>/dev/null || true
+    s_ro=$(blockdev --getro /dev/super_ro 2>/dev/null || echo 0)
+    if test "$s_ro" != 1; then
+        echo "BML_INIT EROFS_RO_MOUNT label=$e_label up=$e_up part=$e_part status=super_ro_not_locked super_ro=$s_ro" > /dev/pmsg0 2>/dev/null || true
+        return 0
+    fi
+    if test -r /sys/class/misc/loop-control/dev && test ! -c /dev/loop-control; then
+        IFS=: read lc_maj lc_min < /sys/class/misc/loop-control/dev
+        mknod -m 600 /dev/loop-control c "$lc_maj" "$lc_min" 2>/dev/null || true
+    fi
+    if test ! -r "/sys/block/$e_loop/dev"; then
+        echo "BML_INIT EROFS_RO_MOUNT label=$e_label up=$e_up part=$e_part status=loop_sysfs_missing loop=$e_loop" > /dev/pmsg0 2>/dev/null || true
+        return 0
+    fi
+    IFS=: read l_maj l_min < "/sys/block/$e_loop/dev"
+    if test ! -b "/dev/$e_loop"; then
+        rm -f "/dev/$e_loop" 2>/dev/null || true
+        mknod -m 400 "/dev/$e_loop" b "$l_maj" "$l_min" 2>/dev/null || true
+    fi
+    losetup -d "/dev/$e_loop" 2>/dev/null || true
+    stat_b=$(awk '{print $1":"$3}' "$super_sys/stat" 2>/dev/null || echo na)
+    irq_b=$(awk '/ufshcd/{s=0; for(i=2;i<=9;i++) s+=$i; print s; exit}' /proc/interrupts 2>/dev/null || echo na)
+    mnt_dir="/mnt/$e_part"
+    mkdir -p "$mnt_dir" 2>/dev/null || true
+    lrc=1
+    if losetup -r -o "$e_off" "/dev/$e_loop" /dev/super_ro 2>/dev/null; then
+        lrc=0
+    elif losetup -o "$e_off" "/dev/$e_loop" /dev/super_ro 2>/dev/null; then
+        lrc=0
+    fi
+    loop_ro=0
+    mrc=99
+    file_bytes=0
+    file_sha=none
+    ko_count=na
+    urc=na
+    drc=na
+    if test "$lrc" = 0; then
+        blockdev --setro "/dev/$e_loop" 2>/dev/null || true
+        loop_ro=$(blockdev --getro "/dev/$e_loop" 2>/dev/null || echo 0)
+        if test "$loop_ro" = 1; then
+            mount -t erofs -o ro "/dev/$e_loop" "$mnt_dir" 2>/dev/null
+            mrc=$?
+            if test "$mrc" = 0; then
+                if test -r "$mnt_dir/$e_file"; then
+                    file_bytes=$(wc -c < "$mnt_dir/$e_file" 2>/dev/null | tr -d ' \n')
+                    file_sha=$(sha256sum "$mnt_dir/$e_file" 2>/dev/null | awk '{print $1}')
+                fi
+                if test "$e_part" = vendor_dlkm_a; then
+                    ko_count=$(ls -1 "$mnt_dir"/lib/modules/*.ko 2>/dev/null | wc -l | tr -d ' \n')
+                fi
+                if test "$e_part" = system_a && test "$6" = apex_unzip; then
+                    a_file="$mnt_dir/system/apex/com.android.runtime.apex"
+                    a_img=/tmp/apex_payload.img
+                    a_unzip=9
+                    a_bytes=0
+                    a_sha=none
+                    rm -f "$a_img" 2>/dev/null || true
+                    if test -r "$a_file"; then
+                        /bin/busybox unzip -p "$a_file" apex_payload.img > "$a_img" 2>/dev/null
+                        a_unzip=$?
+                        a_bytes=$(wc -c < "$a_img" 2>/dev/null | tr -d ' \n')
+                        a_sha=$(sha256sum "$a_img" 2>/dev/null | awk '{print $1}')
+                    fi
+                    echo "BML_INIT EROFS_APEX_UNZIP label=$e_label unzip_rc=$a_unzip bytes=$a_bytes sha256=$a_sha up=$e_up" > /dev/pmsg0 2>/dev/null || true
+                fi
+                if test "$e_part" = system_a && test "$6" = apex_direct; then
+                    a_file="$mnt_dir/system/apex/com.android.runtime.apex"
+                    a_loop=loop3
+                    a_mnt=/mnt/apex_runtime
+                    a_off=4096
+                    a_size=13160448
+                    a_loop_rc=99
+                    a_mount_rc=99
+                    a_libc=0
+                    a_run_rc=99
+                    a_out_bytes=0
+                    a_out_sha=none
+                    a_out_head=none
+                    mkdir -p "$a_mnt" /tmp 2>/dev/null || true
+                    echo "BML_INIT EROFS_APEX_DIRECT_START label=$e_label up=$e_up" > /dev/pmsg0 2>/dev/null || true
+                    if test -r "$a_file"; then
+                        if test -r "/sys/block/$a_loop/dev"; then
+                            IFS=: read amaj amin < "/sys/block/$a_loop/dev"
+                            rm -f "/dev/$a_loop" 2>/dev/null || true
+                            mknod -m 400 "/dev/$a_loop" b "$amaj" "$amin" 2>/dev/null || true
+                        fi
+                        losetup -d "/dev/$a_loop" 2>/dev/null || true
+                        losetup -r -o "$a_off" "/dev/$a_loop" "$a_file" 2>/dev/null
+                        a_loop_rc=$?
+                        echo "BML_INIT EROFS_APEX_DIRECT_STEP step=losetup rc=$a_loop_rc label=$e_label" > /dev/pmsg0 2>/dev/null || true
+                        if test "$a_loop_rc" = 0; then
+                            mount -t ext4 -o ro "/dev/$a_loop" "$a_mnt" 2>/dev/null
+                            a_mount_rc=$?
+                            echo "BML_INIT EROFS_APEX_DIRECT_STEP step=mount_ext4 rc=$a_mount_rc label=$e_label" > /dev/pmsg0 2>/dev/null || true
+                            if test "$a_mount_rc" = 0; then
+                                if test -r "$a_mnt/lib64/bionic/libc.so"; then
+                                    a_libc=1
+                                fi
+                                echo "BML_INIT EROFS_APEX_DIRECT_STEP step=libc present=$a_libc label=$e_label" > /dev/pmsg0 2>/dev/null || true
+                                if test "$a_libc" = 1; then
+                                    rm -f /tmp/apex_run.rc 2>/dev/null || true
+                                    ( LD_LIBRARY_PATH="$a_mnt/lib64:$a_mnt/lib64/bionic:$mnt_dir/system/lib64" "$mnt_dir/system/bin/bootstrap/linker64" "$mnt_dir/system/bin/sh" -c '/mnt/system_a/system/bin/bootstrap/linker64 /mnt/system_a/system/bin/toybox sha256sum /mnt/system_a/system/bin/sh /mnt/system_a/system/bin/toybox' > /tmp/apex_run.out 2>/tmp/apex_run.err; echo $? > /tmp/apex_run.rc ) &
+                                    a_pid=$!
+                                    a_wait=0
+                                    while test ! -s /tmp/apex_run.rc; do
+                                        a_wait=$((a_wait + 1))
+                                        if test "$a_wait" -gt 5; then
+                                            break
+                                        fi
+                                        sleep 1
+                                    done
+                                    if test -s /tmp/apex_run.rc; then
+                                        a_run_rc=$(cat /tmp/apex_run.rc 2>/dev/null || echo 99)
+                                        wait "$a_pid" 2>/dev/null || true
+                                    else
+                                        kill -9 "$a_pid" 2>/dev/null || true
+                                        wait "$a_pid" 2>/dev/null || true
+                                        a_run_rc=124
+                                    fi
+                                    a_out_bytes=$(wc -c < /tmp/apex_run.out 2>/dev/null | tr -d ' \n')
+                                    a_out_sha=$(sha256sum /tmp/apex_run.out 2>/dev/null | awk '{print $1}')
+                                    a_out_head=$(od -An -tx1 -N32 /tmp/apex_run.out 2>/dev/null | tr -d ' \n')
+                                    a_hash_sh=$(head -n 1 /tmp/apex_run.out 2>/dev/null | cut -c1-64)
+                                    a_hash_toy=$(head -n 2 /tmp/apex_run.out 2>/dev/null | tail -n 1 | cut -c1-64)
+                                fi
+                                umount "$a_mnt" 2>/dev/null || true
+                            fi
+                            losetup -d "/dev/$a_loop" 2>/dev/null || true
+                        fi
+                    fi
+                    echo "BML_INIT EROFS_APEX_DIRECT_RESULT label=$e_label loop_rc=$a_loop_rc mount_rc=$a_mount_rc libc=$a_libc run_rc=$a_run_rc out_bytes=$a_out_bytes out_sha256=$a_out_sha out_head=$a_out_head hash_sh=$a_hash_sh hash_toy=$a_hash_toy up_end=$(cut -d' ' -f1 /proc/uptime)" > /dev/pmsg0 2>/dev/null || true
+                    rm -f /tmp/apex_run.out /tmp/apex_run.err /tmp/apex_run.rc 2>/dev/null || true
+                fi
+                if test "$e_part" = system_a && test "$6" = maps; then
+                    x_link=/system/bin/bootstrap/linker64
+                    mkdir -p /system/bin/bootstrap /tmp 2>/dev/null || true
+                    rm -f "$x_link" /tmp/blockprog /tmp/maps.out 2>/dev/null || true
+                    ln -s "$mnt_dir/system/bin/bootstrap/linker64" "$x_link" 2>/dev/null || true
+                    mkfifo /tmp/blockprog 2>/dev/null || mknod /tmp/blockprog p 2>/dev/null || true
+                    "$x_link" /tmp/blockprog >/tmp/maps.out 2>&1 &
+                    mp_pid=$!
+                    sleep 1
+                    mp_exe=0
+                    mp_mount=0
+                    mp_bytes=0
+                    mp_status=none
+                    if test -r "/proc/$mp_pid/maps"; then
+                        mp_status=present
+                        mp_exe=$(grep -c 'bootstrap/linker64' "/proc/$mp_pid/maps" 2>/dev/null || true)
+                        mp_mount=$(grep -c "$mnt_dir" "/proc/$mp_pid/maps" 2>/dev/null || true)
+                        mp_bytes=$(wc -c < "/proc/$mp_pid/maps" 2>/dev/null | tr -d ' \n')
+                    fi
+                    echo "BML_INIT EROFS_MAPS label=$e_label pid=$mp_pid status=$mp_status exe_hit=$mp_exe mount_hit=$mp_mount maps_bytes=$mp_bytes up=$e_up" > /dev/pmsg0 2>/dev/null || true
+                    kill -9 "$mp_pid" 2>/dev/null || true
+                    wait "$mp_pid" 2>/dev/null || true
+                    rm -f /tmp/blockprog "$x_link" 2>/dev/null || true
+                fi
+                if test "$e_part" = system_a && test "$6" = hash; then
+                    h_src="$mnt_dir/system/bin/bootstrap/linker64"
+                    h_bytes=0
+                    h_sha=none
+                    if test -r "$h_src"; then
+                        h_bytes=$(stat -c %s "$h_src" 2>/dev/null || echo 0)
+                        h_sha=$(sha256sum "$h_src" 2>/dev/null | awk '{print $1}')
+                    fi
+                    echo "BML_INIT EROFS_HASH label=$e_label src_bytes=$h_bytes src_sha256=$h_sha up=$e_up" > /dev/pmsg0 2>/dev/null || true
+                fi
+                if test "$e_part" = system_a && test "$6" = exec; then
+                    erofs_exec_probe "$e_label" "$mnt_dir"
+                fi
+                umount "$mnt_dir" 2>/dev/null
+                urc=$?
+            fi
+        fi
+        losetup -d "/dev/$e_loop" 2>/dev/null
+        drc=$?
+    fi
+    stat_a=$(awk '{print $1":"$3}' "$super_sys/stat" 2>/dev/null || echo na)
+    irq_a=$(awk '/ufshcd/{s=0; for(i=2;i<=9;i++) s+=$i; print s; exit}' /proc/interrupts 2>/dev/null || echo na)
+    read e_up_end e_idle_end < /proc/uptime || e_up_end=$e_up
+    echo "BML_INIT EROFS_RO_MOUNT label=$e_label up=$e_up up_end=$e_up_end part=$e_part loop=$e_loop offset=$e_off super_ro=$s_ro loop_ro=$loop_ro losetup_rc=$lrc mount_rc=$mrc file=$e_file file_bytes=${file_bytes:-0} sha256=${file_sha:-none} ko_count=${ko_count:-na} umount_rc=$urc detach_rc=$drc stat_before=$stat_b stat_after=$stat_a ufs_irq_before=$irq_b ufs_irq_after=$irq_a" > /dev/pmsg0 2>/dev/null || true
+}
+
+erofs_exec_probe() {
+    x_label=$1
+    x_mnt=$2
+    x_rel=system/bin/bootstrap/linker64
+    x_src="$x_mnt/$x_rel"
+    x_link=/system/bin/bootstrap/linker64
+    echo "BML_INIT EROFS_EXEC_ENTER label=$x_label" > /dev/pmsg0 2>/dev/null || true
+    x_super=
+    for part in /sys/block/sd*/sd*; do
+        test -r "$part/uevent" || continue
+        if grep -Fxq 'PARTNAME=super' "$part/uevent" 2>/dev/null; then
+            x_super=$part
+            break
+        fi
+    done
+    read x_up x_idle < /proc/uptime || x_up=0
+    x_src_bytes=0
+    if test -r "$x_src"; then
+        x_src_bytes=$(stat -c %s "$x_src" 2>/dev/null || echo 0)
+    fi
+    echo "BML_INIT EROFS_EXEC_STAT label=$x_label src_bytes=$x_src_bytes up=$x_up" > /dev/pmsg0 2>/dev/null || true
+    x_stat_b=$(awk '{print $1":"$3}' "$x_super/stat" 2>/dev/null || echo na)
+    x_irq_b=$(awk '/ufshcd/{s=0; for(i=2;i<=9;i++) s+=$i; print s; exit}' /proc/interrupts 2>/dev/null || echo na)
+    mkdir -p /system/bin/bootstrap 2>/dev/null || true
+    rm -f "$x_link" 2>/dev/null || true
+    ln -s "$x_src" "$x_link" 2>/dev/null || true
+    mkdir -p /tmp 2>/dev/null || true
+    x_out=/tmp/erofs_exec.out
+    x_err=/tmp/erofs_exec.err
+    x_rcf=/tmp/erofs_exec.rc
+    rm -f "$x_out" "$x_err" "$x_rcf" 2>/dev/null || true
+    x_launched=0
+    x_rc=127
+    if test -x "$x_src"; then
+        x_launched=1
+        ( "$x_link" --help >"$x_out" 2>"$x_err"; echo $? >"$x_rcf" ) &
+        x_pid=$!
+        x_wait=0
+        while test ! -s "$x_rcf"; do
+            x_wait=$((x_wait + 1))
+            if test "$x_wait" -gt 5; then
+                break
+            fi
+            sleep 1
+        done
+        if test -s "$x_rcf"; then
+            x_rc=$(cat "$x_rcf" 2>/dev/null || echo 127)
+            wait "$x_pid" 2>/dev/null || true
+        else
+            kill -9 "$x_pid" 2>/dev/null || true
+            wait "$x_pid" 2>/dev/null || true
+            x_rc=124
+        fi
+    fi
+    x_out_bytes=$(wc -c < "$x_out" 2>/dev/null | tr -d ' \n' || echo 0)
+    x_out_sha=$(sha256sum "$x_out" 2>/dev/null | awk '{print $1}' || true)
+    x_out_head=$(od -An -tx1 -N32 "$x_out" 2>/dev/null | tr -d ' \n' || true)
+    x_err_bytes=$(wc -c < "$x_err" 2>/dev/null | tr -d ' \n' || echo 0)
+    x_stat_a=$(awk '{print $1":"$3}' "$x_super/stat" 2>/dev/null || echo na)
+    x_irq_a=$(awk '/ufshcd/{s=0; for(i=2;i<=9;i++) s+=$i; print s; exit}' /proc/interrupts 2>/dev/null || echo na)
+    read x_up_end x_idle_end < /proc/uptime || x_up_end=$x_up
+    echo "BML_INIT EROFS_EXEC_RESULT label=$x_label launched=$x_launched rc=$x_rc out_bytes=$x_out_bytes out_sha256=$x_out_sha out_head=$x_out_head" > /dev/pmsg0 2>/dev/null || true
+    echo "BML_INIT EROFS_EXEC_IO label=$x_label err_bytes=$x_err_bytes stat_before=$x_stat_b stat_after=$x_stat_a ufs_irq_before=$x_irq_b ufs_irq_after=$x_irq_a up_end=$x_up_end" > /dev/pmsg0 2>/dev/null || true
+    rm -f "$x_out" "$x_err" "$x_rcf" "$x_link" 2>/dev/null || true
+}
+
+stall_dump_if_needed() {
+    sd_src=$1
+    test ! -f /tmp/pid1_done || return 0
+    test ! -f /tmp/stall_dumped || return 0
+    test -r /tmp/pid1_tick || return 0
+    sd_last=$(cat /tmp/pid1_tick 2>/dev/null || echo 0)
+    read sd_up sd_idle < /proc/uptime || sd_up=0
+    sd_now=${sd_up%%.*}
+    sd_diff=$((sd_now - sd_last))
+    if test "$sd_diff" -ge 2; then
+        echo "$sd_up" > /tmp/stall_dumped 2>/dev/null || true
+        p1_stat=$(awk '{print "state="$3" cpu="$39}' /proc/1/stat 2>/dev/null || echo na)
+        p1_wchan=$(cat /proc/1/wchan 2>/dev/null || echo na)
+        echo "BML_INIT STALL_DUMP_BEGIN src=$sd_src up=$sd_up last_tick=$sd_last diff=$sd_diff pid1=($p1_stat wchan=$p1_wchan)" > /dev/pmsg0 2>/dev/null || true
+        if test -r /proc/1/stack; then
+            while IFS= read -r sl; do
+                echo "BML_INIT PID1_STACK $sl" > /dev/pmsg0 2>/dev/null || true
+            done < /proc/1/stack
+        fi
+        echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+        echo w > /proc/sysrq-trigger 2>/dev/null || true
+        echo l > /proc/sysrq-trigger 2>/dev/null || true
+        echo "BML_INIT STALL_DUMP_END src=$sd_src up=$sd_up" > /dev/pmsg0 2>/dev/null || true
+    fi
+}
+
+storage_inventory_once() {
+    inv_label=$1
+    read inv_up inv_idle < /proc/uptime || inv_up=0
+    block_summary=
+    for disk in /sys/block/sd*; do
+        test -d "$disk" || continue
+        disk_name=${disk##*/}
+        disk_size=$(cat "$disk/size" 2>/dev/null)
+        disk_model=$(cat "$disk/device/model" 2>/dev/null | tr ' ' '_')
+        disk_driver=$(readlink -f "$disk/device/driver" 2>/dev/null)
+        disk_driver=${disk_driver##*/}
+        block_summary="$block_summary ${disk_name}:size=${disk_size:-na}:model=${disk_model:-na}:driver=${disk_driver:-na}"
+        for part in "$disk"/"$disk_name"*; do
+            test -r "$part/uevent" || continue
+            while IFS= read -r entry; do
+                case "$entry" in PARTNAME=super) block_summary="$block_summary SUPER=${part##*/}";; esac
+            done < "$part/uevent"
+        done
+    done
+    host_summary=
+    for host in /sys/class/scsi_host/host*; do
+        test -d "$host" || continue
+        host_summary="$host_summary ${host##*/}:$(cat "$host/proc_name" 2>/dev/null)"
+    done
+    ufs_summary=
+    for ufs in /sys/bus/ufs/devices/* /sys/class/ufs/*; do
+        test -e "$ufs" || continue
+        ufs_summary="$ufs_summary ${ufs##*/}"
+    done
+    echo "BML_INIT STORAGE_ENUM label=$inv_label up=$inv_up block=${block_summary:-none} scsi=${host_summary:-none} ufs=${ufs_summary:-none}" > /dev/pmsg0 2>/dev/null || true
+}
+
+pmsg_ready=0
+pmsg_checkpoint() {
+    read uptime idle < /proc/uptime || uptime=0
+    test "$$" = 1 && echo "${uptime%%.*}" > /tmp/pid1_tick 2>/dev/null || true
+    echo "BML_INIT PHASE=$1 MODULE=${module:-none} PID=$$ UPTIME=$uptime RC=${rc:-none}" > /dev/pmsg0 2>/dev/null || return 1
+}
+pmsg_fail() { echo "PMSG_FAIL_NO_REBOOT" >> /probe.log; pmsg_ready=0; return 0; }
+finish() { echo "STOP sleep=$1 reason=${2:-unknown}"; [ -e /dev/pmsg0 ] && printf 'STAGE1_FINISH sleep=%s reason=%s\n' "$1" "${2:-unknown}" > /dev/pmsg0 2>/dev/null || true; if test "$pmsg_ready" = 1; then pmsg_checkpoint "finish-$1"; fi; dmesg; sleep "$1"; reboot -f; while true; do sleep 60; done; }
+mount -t proc proc /proc || finish 6 mount_proc_failed
+mount -t sysfs sysfs /sys || finish 6 mount_sysfs_failed
+mount -t tmpfs -o mode=0755 tmpfs /dev || finish 6 mount_dev_failed
+mknod -m 666 /dev/null c 1 3 || finish 6 mknod_null_failed
+mknod -m 600 /dev/console c 5 1 || finish 6 mknod_console_failed
+mknod -m 600 /dev/kmsg c 1 11 || finish 6 mknod_kmsg_failed
+echo "BML_RUN_TOKEN init=early" > /dev/kmsg 2>/dev/null || true
+echo BML_USB_LOG_PROBE_PID1
+insmod /lib/modules/bml_die_probe.ko 2>/dev/null || echo BML_DIE_PROBE_LOAD_FAIL > /dev/kmsg
+
+dormant_suppliers() {
+    count=0
+    pending_names=
+    for supplier in /sys/bus/platform/devices/a600000.ssusb/supplier:*; do
+        test -e "$supplier" || continue
+        status=$(cat "$supplier/status" 2>/dev/null)
+        if test "$status" != available; then
+            count=$((count + 1))
+            pending_names="$pending_names $(basename "$supplier"):$status"
+        fi
+    done
+    # Command substitution swallows the per-supplier lines, so keep the detail in a
+    # file that pmsg_checkpoint tails instead of losing the identity of the one
+    # supplier that is still dormant.
+    echo "SUPPLIER_PENDING_DETAIL count=$count $pending_names" >> /probe.log
+    echo "$count"
+}
+wait_suppliers() {
+    attempt=0
+    while test "$attempt" -lt 10; do
+        pending=$(dormant_suppliers | tail -n 1)
+        read uptime idle < /proc/uptime
+        echo "SUPPLIER_WAIT attempt=$attempt pending=$pending uptime=$uptime"
+        echo "BML_INIT SUPPLIER_WAIT attempt=$attempt pending=$pending up=$uptime" > /dev/pmsg0 2>/dev/null || true
+        if test "$pending" = 0; then
+            echo SUPPLIERS_AVAILABLE
+            pmsg_checkpoint suppliers-ready || true
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+    echo SUPPLIERS_STILL_PENDING
+    pmsg_checkpoint suppliers-pending || true
+    return 0
+}
+bind_usb_driver() {
+    attempt=0
+    while test "$attempt" -lt 3; do
+        if test -e /sys/bus/platform/devices/a600000.ssusb/driver; then
+            echo USB_DRIVER_BOUND
+            pmsg_checkpoint usb-bound || pmsg_fail
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        echo "USB_BIND_ATTEMPT $attempt"
+        echo a600000.ssusb > /sys/bus/platform/drivers/msm-dwc3/bind 2>/dev/null
+        echo "USB_BIND_RC $?"
+        sleep 1
+    done
+    return 0
+}
+provider_diag() {
+    echo PROVIDER_DIAG_BEGIN
+    for node in 100000.clock-controller 15000000.apps-smmu 1600000.interconnect                 16c0000.interconnect 16e0000.interconnect 1780000.interconnect                 31100000.interconnect soc:interconnect@1 clock-controller@1fd5044                 arbiter@c400000; do
+        path=/sys/devices/platform/soc/$node
+        test -e "$path" || path=/sys/devices/platform/$node
+        echo "NODE $node"
+        readlink -f "$path/driver" 2>/dev/null
+        cat "$path/waiting_for_supplier" 2>/dev/null
+    done
+    echo "RSC_CLK_CHILDREN"
+    ls -l /sys/bus/platform/drivers/clk-rpmh/ 2>/dev/null
+    echo "BCM_VOTER_BOUND"
+    ls -l /sys/bus/platform/drivers/bcm_voter/ 2>/dev/null
+    echo "SPMI_BUS"
+    ls /sys/bus/spmi/devices 2>/dev/null | tr '\n' ' '
+    echo
+    dmesg | grep -Ei 'ICC provider|qnoc|bcm_voter|tcsrcc|spmi-pmic-arb|eusb2|repeater|apps-smmu|arm-smmu|clk-rpmh' | tail -n 80
+    echo PROVIDER_DIAG_END
+    pmsg_checkpoint provider-diag || true
+}
+
+voter_diag() {
+    echo VOTER_DIAG_BEGIN
+    mkdir -p /sys/kernel/debug
+    mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+    echo "DEFERRED_FULL"
+    cat /sys/kernel/debug/devices_deferred 2>/dev/null
+    echo "VOTER_DEVICES"
+    for voter in /sys/devices/platform/soc/soc:bcm_voter@*; do
+        test -e "$voter" || continue
+        echo "VOTER $voter driver=$(readlink -f "$voter/driver" 2>/dev/null)"
+        echo "  waiting_for_supplier=$(cat "$voter/waiting_for_supplier" 2>/dev/null)"
+        echo "  crm_name=$(cat "$voter/of_node/qcom,crm-name" 2>/dev/null | tr '\0' ' ')"
+        for supplier in "$voter"/supplier:*; do
+            test -e "$supplier" || continue
+            echo "  supplier $(basename "$supplier") status=$(cat "$supplier/status" 2>/dev/null)"
+        done
+    done
+    echo "CRM_DEVICES"
+    for crm in /sys/devices/platform/soc/*.crm; do
+        test -e "$crm" || continue
+        echo "CRM $crm driver=$(readlink -f "$crm/driver" 2>/dev/null)"
+        echo "  waiting_for_supplier=$(cat "$crm/waiting_for_supplier" 2>/dev/null)"
+        for supplier in "$crm"/supplier:*; do
+            test -e "$supplier" || continue
+            echo "  supplier $(basename "$supplier") status=$(cat "$supplier/status" 2>/dev/null)"
+        done
+    done
+    echo "MCVIRT_PROPERTIES"
+    node=/sys/devices/platform/soc/31100000.interconnect
+    for property in qcom,bcm-voters qcom,bcm-voter-names qcom,icc-clocks; do
+        echo "  $property=$(od -An -tx4 "$node/of_node/$property" 2>/dev/null | tr -s ' ' ' ')"
+    done
+    echo "CLK_RPMH_DEVICES"
+    ls -l /sys/bus/platform/drivers/clk-rpmh/ 2>/dev/null
+    echo "RPMH_RSC_DEVICES"
+    ls -d /sys/devices/platform/soc/*.rsc 2>/dev/null
+    dmesg | grep -Ei 'crm|bcm|rpmh|interconnect|icc' | tail -n 120
+    echo VOTER_DIAG_END
+    pmsg_checkpoint voter-diag || pmsg_fail
+}
+bind_voters() {
+    echo CRM_BIND_BEGIN
+    for crm in $(ls /sys/bus/platform/devices 2>/dev/null | grep -E '\.crm$'); do
+        echo "CRM_BIND_TRY $crm driver=$(readlink -f /sys/bus/platform/devices/$crm/driver 2>/dev/null)"
+        if test ! -e /sys/bus/platform/devices/$crm/driver; then
+            echo "$crm" > /sys/bus/platform/drivers/crm/bind 2>/dev/null
+            echo "CRM_BIND_RC $? driver=$(readlink -f /sys/bus/platform/devices/$crm/driver 2>/dev/null)"
+        fi
+    done
+    echo CRM_BIND_END
+    pmsg_checkpoint crm-bound || pmsg_fail
+    for voter in $(ls /sys/bus/platform/devices 2>/dev/null | grep '^soc:bcm_voter@'); do
+        echo "VOTER_BIND_TRY $voter"
+        if test ! -e /sys/bus/platform/devices/$voter/driver; then
+            echo "$voter" > /sys/bus/platform/drivers/bcm_voter/bind 2>/dev/null
+        fi
+        echo "VOTER_BIND_RC $? driver=$(readlink -f /sys/bus/platform/devices/$voter/driver 2>/dev/null)"
+    done
+    pmsg_checkpoint voters-bound || pmsg_fail
+}
+rebind_qnoc() {
+    for node in 1780000.interconnect 31100000.interconnect soc:interconnect@1                 16c0000.interconnect 16e0000.interconnect; do
+        device=/sys/bus/platform/devices/$node
+        test -e "$device" || device=/sys/bus/platform/devices/soc:$node
+        test -e "$device" || continue
+        name=$(basename "$device")
+        echo "QNOC_REBIND $name driver=$(readlink -f "$device/driver" 2>/dev/null)"
+        if test ! -e "$device/driver"; then
+            echo "$name" > /sys/bus/platform/drivers/qnoc-canoe/bind 2>/dev/null
+            echo "QNOC_BIND_RC $? driver=$(readlink -f "$device/driver" 2>/dev/null)"
+        fi
+    done
+    pmsg_checkpoint qnoc-rebound || true
+}
+GADGET_STREAM_SECONDS=86400
+gadget_first() {
+    echo GADGET_FIRST_BEGIN
+    pmsg_checkpoint gadget-first-entry >/dev/null 2>&1 &
+    echo "USB_CONTROLLER driver=$(readlink -f /sys/bus/platform/devices/a600000.ssusb/driver 2>/dev/null)"
+    echo "DWC3_CHILD $(ls -d /sys/bus/platform/devices/a600000.dwc3 2>/dev/null)"
+    echo "UDC_LIST $(ls /sys/class/udc 2>/dev/null | tr '\n' ' ')"
+    ssusb_i=0
+    ssusb_bound=0
+    while test "$ssusb_i" -lt 25; do
+        if test -L /sys/bus/platform/devices/a600000.ssusb/driver && test -e /sys/bus/platform/devices/a600000.ssusb/driver; then
+            ssusb_bound=1
+            break
+        fi
+        usleep 200000 2>/dev/null || sleep 1
+        ssusb_i=$((ssusb_i + 1))
+    done
+    read ssusb_up ssusb_idle < /proc/uptime || ssusb_up=0
+    echo "BML_INIT SSUSB_WAIT bound=$ssusb_bound polls=$ssusb_i up=$ssusb_up" > /dev/pmsg0 2>/dev/null || true
+    udc_wait=0
+    role_rc=none
+    role_now=none
+    while test "$udc_wait" -lt 40; do
+        for role in /sys/class/usb_role/*/role; do
+            test -f "$role" || continue
+            echo "ROLE_BEFORE $role $(cat "$role" 2>/dev/null)"
+            echo device > "$role" 2>/dev/null
+            role_rc=$?
+            role_now=$(cat "$role" 2>/dev/null)
+            echo "ROLE_SET $role rc=$role_rc now=$role_now"
+        done
+        udc_hit=0
+        for ctrl in /sys/class/udc/*; do
+            test -e "$ctrl" && udc_hit=1 && break
+        done
+        if test "$udc_hit" = 1; then break; fi
+        usleep 200000 2>/dev/null || sleep 1
+        udc_wait=$((udc_wait + 1))
+    done
+    read rw_up rw_idle < /proc/uptime || rw_up=0
+    echo "BML_INIT ROLE_UDC_DONE role_rc=$role_rc role_now=${role_now:-none} udc_hit=$udc_hit polls=$udc_wait up=$rw_up" > /dev/pmsg0 2>/dev/null || true
+    pmsg_checkpoint gadget-after-udc-wait >/dev/null 2>&1 &
+    echo "UDC_AFTER_WAIT polls=$udc_wait list=$(ls /sys/class/udc 2>/dev/null | tr '\n' ' ')"
+    echo "DWC3_CHILD_AFTER_WAIT $(ls -d /sys/bus/platform/devices/a600000.dwc3 2>/dev/null)"
+    echo GADGET_FIRST_END
+    echo "MARK gadget-first" >> /probe.log
+    udc=
+    for controller in /sys/class/udc/*; do
+        test -e "$controller" || continue
+        udc=${controller##*/}
+        break
+    done
+    if test -z "$udc"; then
+        echo NO_UDC_AFTER_DWC3_PROBE
+        pmsg_checkpoint gadget-no-udc >/dev/null 2>&1 &
+        echo "MARK no-udc" >> /probe.log
+        return 0
+    fi
+    echo "UDC_FOUND $udc"
+    ( read uf_up uf_idle < /proc/uptime; echo "BML_INIT UDC_FOUND=$udc UPTIME=$uf_up" > /dev/pmsg0 2>/dev/null || true ) &
+    echo "MARK udc-found" >> /probe.log
+    mkdir -p /config
+    mount -t configfs none /config 2>/dev/null || echo CONFIGFS_MOUNT_FAILED
+    g=/config/usb_gadget/BMLlog
+    mkdir -p "$g" 2>/dev/null || echo GADGET_DIR_FAILED
+    echo 0x1d6b > "$g/idVendor" 2>/dev/null
+    echo 0x0104 > "$g/idProduct" 2>/dev/null
+    mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409" 2>/dev/null
+    echo BML_LOG > "$g/strings/0x409/serialnumber" 2>/dev/null
+    echo BMLNative > "$g/strings/0x409/manufacturer" 2>/dev/null
+    echo NativeKernelLog > "$g/strings/0x409/product" 2>/dev/null
+    echo ACMLog > "$g/configs/c.1/strings/0x409/configuration" 2>/dev/null
+    echo 0xEF > "$g/bDeviceClass" 2>/dev/null
+    echo 0x02 > "$g/bDeviceSubClass" 2>/dev/null
+    echo 0x01 > "$g/bDeviceProtocol" 2>/dev/null
+    mkdir "$g/functions/acm.GS0" 2>/dev/null || echo ACM_FUNCTION_FAILED
+    ln -sf "$g/functions/acm.GS0" "$g/configs/c.1/acm.GS0" 2>/dev/null
+    mkdir "$g/functions/ncm.usb0" 2>/dev/null || echo NCM_FUNCTION_FAILED
+    _ncm_octet=00
+    echo "02:${_ncm_octet}:${_ncm_octet}:${_ncm_octet}:${_ncm_octet}:02" > "$g/functions/ncm.usb0/dev_addr" 2>/dev/null || true
+    echo "02:${_ncm_octet}:${_ncm_octet}:${_ncm_octet}:${_ncm_octet}:01" > "$g/functions/ncm.usb0/host_addr" 2>/dev/null || true
+    ln -sf "$g/functions/ncm.usb0" "$g/configs/c.1/ncm.usb0" 2>/dev/null
+    echo "$udc" > "$g/UDC" 2>/dev/null
+    bind_rc=$?
+    echo "UDC_BIND_RC $bind_rc state=$(cat "$g/UDC" 2>/dev/null)"
+    ( read bind_up bind_idle < /proc/uptime; echo "BML_INIT USB_BIND_RC=$bind_rc UDC=$udc UPTIME=$bind_up" > /dev/pmsg0 2>/dev/null || true ) &
+    test "$bind_rc" = 0 || return 1
+    echo "MARK udc-bound" >> /probe.log
+    if test -d /sys/class/net/usb0; then
+        ifconfig usb0 169.254.42.2 netmask 255.255.0.0 up 2>/dev/null || ip addr add 169.254.42.2/16 dev usb0 2>/dev/null || true; ip -6 addr add fe80::42:2/64 dev usb0 2>/dev/null || true
+        ip link set usb0 up 2>/dev/null || true
+        ncm_state=$(cat /sys/class/net/usb0/operstate 2>/dev/null || echo na)
+        ncm_mac=$(cat /sys/class/net/usb0/address 2>/dev/null || echo na)
+        echo "BML_INIT USB_NET_UP iface=usb0 ip=169.254.42.2 state=$ncm_state mac=$ncm_mac" > /dev/pmsg0 2>/dev/null || true
+        ( while true; do printf 'VIVO_NATIVE_TCP_OK %s\n' "$(cut -d' ' -f1 /proc/uptime)" | nc -l -p 4242 2>/dev/null || sleep 1; done ) &
+        ( nc -l -p 4243 > /tmp/alpine-rootfs.tar.gz 2>/tmp/nc4243.err; nc_rc=$?; mkdir -p /mnt/alpine_lower /mnt/alpine_rw /mnt/alpine 2>/dev/null || true; mount -t tmpfs -o size=768m tmpfs /mnt/alpine_lower 2>/dev/null || true; tar -xzf /tmp/alpine-rootfs.tar.gz -C /mnt/alpine_lower 2>/tmp/alpine_tar.err; tar_rc=$?; rm -f /tmp/alpine-rootfs.tar.gz 2>/dev/null || true; mount -o remount,ro /mnt/alpine_lower 2>/dev/null || true; mount -t tmpfs -o size=512m tmpfs /mnt/alpine_rw 2>/dev/null || true; mkdir -p /mnt/alpine_rw/upper /mnt/alpine_rw/work; mount -t overlay overlay -o lowerdir=/mnt/alpine_lower,upperdir=/mnt/alpine_rw/upper,workdir=/mnt/alpine_rw/work /mnt/alpine 2>/tmp/alpine_ov.err; ov_rc=$?; mkdir -p /mnt/alpine/proc /mnt/alpine/sys /mnt/alpine/dev /mnt/alpine/dev/pts /mnt/alpine/tmp; mount -t proc proc /mnt/alpine/proc 2>/dev/null || true; mount -t sysfs sysfs /mnt/alpine/sys 2>/dev/null || true; mount --bind /dev /mnt/alpine/dev 2>/dev/null || true; mkdir -p /mnt/alpine/dev/pts; mount -t devpts devpts /mnt/alpine/dev/pts 2>/dev/null || true; hostname vivo-pad6pro-native 2>/dev/null || true; chroot /mnt/alpine /usr/sbin/dropbear -R -E -F -p 22 >/tmp/dropbear.log 2>&1 & db_pid=$!; echo "BML_INIT ALPINE_SSH_UP nc_rc=$nc_rc tar_rc=$tar_rc ov_rc=$ov_rc db_pid=$db_pid" > /dev/pmsg0 2>/dev/null || true ) &
+    else
+        echo "BML_INIT USB_NET_ABSENT" > /dev/pmsg0 2>/dev/null || true
+    fi
+
+    port_num=$(cat "$g/functions/acm.GS0/port_num" 2>/dev/null)
+    case "$port_num" in ""|*[!0-9]*) echo ACM_PORT_INVALID; return 1;; esac
+    test "$port_num" -lt 16 || return 1
+    tty=ttyGS$port_num
+    echo "ACM_PORT=$port_num TTY=$tty"
+    if test -r /sys/class/tty/$tty/dev; then
+        IFS=: read major minor < /sys/class/tty/$tty/dev
+        mknod -m 600 /dev/$tty c "$major" "$minor" || return 1
+        echo "TTYGS_NODE rc=$?"
+        ( read tty_up tty_idle < /proc/uptime; echo "BML_INIT USB_TTY=$tty DEV=$major:$minor UPTIME=$tty_up" > /dev/pmsg0 2>/dev/null || true ) &
+        if test -n "$GADGET_STREAM_SECONDS"; then
+            echo "GADGET_STREAM_BEGIN seconds=$GADGET_STREAM_SECONDS"
+            echo "MARK gadget-stream" >> /probe.log
+            (
+                trap 'echo "BML_INIT WRITER_SIG" > /dev/pmsg0 2>/dev/null || true' HUP PIPE TERM
+                if command exec 3>/dev/$tty 2>/dev/null; then
+                    open_rc=0
+                else
+                    open_rc=$?
+                fi
+                echo "BML_INIT WRITER_OPEN rc=$open_rc tty=$tty" > /dev/pmsg0 2>/dev/null || true
+                seq=0
+                while test "$open_rc" = 0; do
+                    seq=$((seq+1))
+                    i=0
+                    total=0
+                    while test "$i" -lt 200; do
+                        total=$((total+i))
+                        i=$((i+1))
+                    done
+                    read uptime idle < /proc/uptime
+                    echo "BML_INIT WRITER_BEFORE seq=$seq up=$uptime" > /dev/pmsg0 2>/dev/null || true
+                    printf 'BML_INIT_TARGET seq=%s sum=%s uptime=%s port=%s\n' "$seq" "$total" "$uptime" "$port_num" >&3 2>/dev/null
+                    wrc=$?
+                    echo "BML_INIT WRITER_AFTER seq=$seq tty_write_rc=$wrc" > /dev/pmsg0 2>/dev/null || true
+                    usleep 500000 2>/dev/null || sleep 1
+                    if test "$seq" -le 6; then
+                        echo "BML_INIT WRITER_SLEEP_DONE seq=$seq" > /dev/pmsg0 2>/dev/null || true
+                    fi
+                done
+            ) &
+            writer_pid=$!
+            echo "GADGET_STREAM_WRITER pid=$writer_pid"
+            (
+                exec 4</dev/$tty 2>/dev/null || exit 0
+                exec 5>/dev/$tty 2>/dev/null || exit 0
+                stty -echo <&4 2>/dev/null || true
+                echo "BML_INIT TTY_RX_READY tty=$tty" > /dev/pmsg0 2>/dev/null || true
+                while true; do
+                    rx_line=
+                    if read rx_line <&4; then
+                        echo "BML_INIT TTY_RX line=$rx_line" > /dev/pmsg0 2>/dev/null || true
+                        case "$rx_line" in
+                            PING) printf 'PONG\n' >&5 ;;
+                            UPTIME) printf 'UPTIME=%s\n' "$(cut -d' ' -f1 /proc/uptime)" >&5 ;;
+                            EXEC) printf 'EXEC_START\n' >&5; erofs_ro_mount_probe exec-demand system_a loop2 702021632 system/build.prop exec; printf 'EXEC_DONE\n' >&5 ;;
+                            APEX_UNZIP) printf 'APEX_UNZIP_START\n' >&5; erofs_ro_mount_probe apex-unzip system_a loop2 702021632 system/build.prop apex_unzip; printf 'APEX_UNZIP_DONE\n' >&5 ;;
+                            APEX_DIRECT) printf 'APEX_DIRECT_START\n' >&5; erofs_ro_mount_probe apex-direct system_a loop2 702021632 system/build.prop apex_direct; printf 'APEX_DIRECT_DONE\n' >&5 ;;
+                            SH\ *)
+                                sh_cmd=${rx_line#SH }
+                                printf 'SH_BEGIN cmd=%s\n' "$sh_cmd" >&5
+                                echo "BML_INIT SH_EXEC cmd=$sh_cmd" > /dev/pmsg0 2>/dev/null || true
+                                sh_out=$(/bin/sh -c "$sh_cmd" 2>&1)
+                                sh_rc=$?
+                                printf '%s\n' "$sh_out" >&5
+                                printf 'SH_END rc=%s\n' "$sh_rc" >&5
+                                echo "BML_INIT SH_DONE rc=$sh_rc bytes=${#sh_out}" > /dev/pmsg0 2>/dev/null || true
+                                ;;
+                            MAPS) printf 'MAPS_START\n' >&5; erofs_ro_mount_probe maps-demand system_a loop2 702021632 system/build.prop maps; printf 'MAPS_DONE\n' >&5 ;;
+                            HASH) printf 'HASH_START\n' >&5; erofs_ro_mount_probe hash-demand system_a loop2 702021632 system/build.prop hash; printf 'HASH_DONE\n' >&5 ;;
+                            *) printf 'ERR\n' >&5 ;;
+                        esac
+                        echo "BML_INIT TTY_TX line=$rx_line" > /dev/pmsg0 2>/dev/null || true
+                    else
+                        sleep 1
+                    fi
+                done
+            ) &
+            ( read gs_up gs_idle < /proc/uptime; echo "BML_INIT GADGET_STREAM_STARTED tty=$tty port=$port_num UPTIME=$gs_up" > /dev/pmsg0 2>/dev/null || true ) &
+            streamed=0
+            echo "BML_INIT STREAM_LOOP_BEGIN limit=$GADGET_STREAM_SECONDS" > /dev/pmsg0 2>/dev/null || true
+            while test "$streamed" -lt "$GADGET_STREAM_SECONDS"; do
+                sleep 1
+                if kill -0 "$writer_pid" 2>/dev/null; then writer_alive=1; else writer_alive=0; fi
+                stream_udc=none
+                for stream_ctrl in /sys/class/udc/*; do
+                    test -e "$stream_ctrl" || continue
+                    stream_udc=${stream_ctrl##*/}
+                    break
+                done
+                read stream_up stream_idle < /proc/uptime || stream_up=0
+                udc_state=none
+                if test "$stream_udc" != none && test -r "/sys/class/udc/$stream_udc/state"; then
+                    udc_state=$(cat "/sys/class/udc/$stream_udc/state" 2>/dev/null)
+                fi
+                wstat=$(awk '{print $3":"$39}' "/proc/$writer_pid/stat" 2>/dev/null || true)
+                wwchan=$(cat "/proc/$writer_pid/wchan" 2>/dev/null || true)
+                dwc3_irq=$(awk '/dwc3/{s=0; for(i=2;i<=9;i++) s+=$i; print s; exit}' /proc/interrupts 2>/dev/null || true)
+                echo "BML_INIT MONITOR_TICK streamed=$streamed alive=$writer_alive udc=$stream_udc udc_state=${udc_state:-na} wstat=${wstat:-na} wchan=${wwchan:-na} dwc3_irq=${dwc3_irq:-na} up=$stream_up" > /dev/pmsg0 2>/dev/null || true
+                echo "BML_INIT WRITER_STATE alive=$writer_alive udc=$stream_udc udc_state=${udc_state:-na} wstat=${wstat:-na} wchan=${wwchan:-na} dwc3_irq=${dwc3_irq:-na} up=$stream_up" > /dev/pmsg0 2>/dev/null || true
+                if test "${udc_state:-na}" = "not attached" && (test "$streamed" = "3" || test "$streamed" = "8" || test "$streamed" = "15"); then
+                    echo "BML_INIT USB_SOFT_REBIND_BEGIN streamed=$streamed udc=$stream_udc gadget=$g" > /dev/pmsg0 2>/dev/null || true
+                    echo "" > "$g/UDC" 2>/dev/null
+                    unbind_rc=$?
+                    if test "$streamed" = "8" || test "$streamed" = "15"; then
+                        echo "BML_INIT USB_HARD_REBIND_SKIPPED streamed=$streamed reason=platform_driver_unbind_disabled" > /dev/pmsg0 2>/dev/null || true
+                    fi
+                    for rnode in /sys/class/usb_role/*/role; do
+                        test -f "$rnode" || continue
+                        echo none > "$rnode" 2>/dev/null || true
+                    done
+                    usleep 500000 2>/dev/null || sleep 1
+                    for rnode in /sys/class/usb_role/*/role; do
+                        test -f "$rnode" || continue
+                        echo device > "$rnode" 2>/dev/null || true
+                    done
+                    usleep 500000 2>/dev/null || sleep 1
+                    rebind_rc=1
+                    rebind_i=0
+                    while test "$rebind_i" -lt 3; do
+                        echo "$stream_udc" > "$g/UDC" 2>/dev/null
+                        rebind_rc=$?
+                        test "$rebind_rc" = 0 && break
+                        rebind_i=$((rebind_i + 1))
+                        usleep 500000 2>/dev/null || sleep 1
+                    done
+                    if test -d /sys/class/net/usb0; then
+                        ifconfig usb0 169.254.42.2 netmask 255.255.0.0 up 2>/dev/null || ip addr add 169.254.42.2/16 dev usb0 2>/dev/null || true
+                        ip -6 addr add fe80::42:2/64 dev usb0 2>/dev/null || true
+                        ip link set usb0 up 2>/dev/null || true
+                    fi
+                    echo "BML_INIT USB_SOFT_REBIND_DONE streamed=$streamed unbind_rc=$unbind_rc rebind_rc=$rebind_rc retry=$rebind_i hard_rebind=disabled state=$(cat "$g/UDC" 2>/dev/null)" > /dev/pmsg0 2>/dev/null || true
+                fi
+                if test "$inventory20_done" != 1 && test "${stream_up%%.*}" -ge 20; then
+                    inventory20_done=1
+                    emit_sysfs_diag_snapshot uptime20
+                    storage_inventory_once uptime20
+                    if test "${SKIP_UFS:-0}" != 1; then
+                        super_ro_read_probe uptime20 3
+                        erofs_ro_mount_probe uptime20 vendor_a loop1 7662993408 build.prop
+                    else
+                        echo "BML_INIT SKIP_UFS_POST_READ label=uptime20 up=$(cut -d' ' -f1 /proc/uptime)" > /dev/pmsg0 2>/dev/null || true
+                    fi
+                fi
+                if test "$inventory40_done" != 1 && test "${stream_up%%.*}" -ge 40; then
+                    inventory40_done=1
+                    emit_sysfs_diag_snapshot uptime40
+                    storage_inventory_once uptime40
+                fi
+                streamed=$((streamed + 1))
+            done
+            echo "BML_INIT STREAM_LOOP_END streamed=$streamed" > /dev/pmsg0 2>/dev/null || true
+            echo "GADGET_STREAM_END seconds=$streamed"
+            echo "" > "$g/UDC" 2>/dev/null || true
+            kill -9 "$writer_pid" 2>/dev/null || true
+            echo "MARK gadget-stream-end" >> /probe.log
+        fi
+    fi
+    echo GADGET_ATTEMPT_END
+    echo "MARK gadget-attempt" >> /probe.log
+    return 0
+}
+
+test -r /sys/class/pmsg/pmsg0/dev || finish 12 pmsg_dev_missing
+IFS=: read pmsg_major pmsg_minor < /sys/class/pmsg/pmsg0/dev || finish 12 pmsg_dev_read_failed
+mknod -m 600 /dev/pmsg0 c "$pmsg_major" "$pmsg_minor" || finish 12 mknod_pmsg_failed
+echo "NATIVE_MODULE_LOG_PID=$$"
+uname -a
+cat /proc/cmdline
+pmsg_ready=1
+RUN_TOKEN="${BML_RUN_TOKEN:-$(tr -d '-' < /proc/sys/kernel/random/boot_id 2>/dev/null | cut -c1-16)}"
+test -n "$RUN_TOKEN" || RUN_TOKEN="bml-local"
+heartbeat_loop() {
+    while true; do
+        {
+            read hb_up hb_idle < /proc/uptime || return 0
+            hb_cpu=$(awk '{print $39}' /proc/$$/stat 2>/dev/null || echo na)
+            echo "BML_INIT HB $hb_up cpu=$hb_cpu RUN_TOKEN=$RUN_TOKEN"
+        } > /dev/pmsg0 2>/dev/null || return 0
+        stall_dump_if_needed hb
+        sleep 1
+    done
+}
+heartbeat_loop &
+echo "HEARTBEAT_STARTED pid=$!"
+bg_sampler() {
+    while true; do
+        read sb_up sb_idle < /proc/uptime || return 0
+        sb_s=none
+        if test -L /sys/bus/platform/devices/15000000.apps-smmu/driver && test -e /sys/bus/platform/devices/15000000.apps-smmu/driver; then
+            sb_s=$(readlink -f /sys/bus/platform/devices/15000000.apps-smmu/driver 2>/dev/null)
+            sb_s=${sb_s##*/}
+        fi
+        sb_d=none
+        if test -L /sys/bus/platform/devices/a600000.ssusb/driver && test -e /sys/bus/platform/devices/a600000.ssusb/driver; then
+            sb_d=$(readlink -f /sys/bus/platform/devices/a600000.ssusb/driver 2>/dev/null)
+            sb_d=${sb_d##*/}
+        fi
+        sb_u=none
+        for sb_ctrl in /sys/class/udc/*; do
+            test -e "$sb_ctrl" || continue
+            sb_u=${sb_ctrl##*/}
+            break
+        done
+        test -d /sys/module/arm_smmu && sb_m=loaded || sb_m=absent
+        echo "BML_INIT SB $sb_up s=$sb_s d=$sb_d u=$sb_u m=$sb_m RUN_TOKEN=$RUN_TOKEN" > /dev/pmsg0 2>/dev/null || return 0
+        sleep 1
+    done
+}
+bg_sampler &
+echo "BG_SAMPLER_STARTED pid=$!"
+pmsg_checkpoint start || pmsg_fail
+klog_relay() {
+    klog_budget=20000
+    cat /dev/kmsg 2>/dev/null | while IFS= read -r klog_record; do
+        test "$klog_budget" -gt 0 || break
+        klog_budget=$((klog_budget - 1))
+        printf 'KLOG %s\n' "$klog_record" > /dev/pmsg0 2>/dev/null || break
+    done
+}
+klog_relay &
+echo "BML_INIT RUN_MARKER id=bml RUN_TOKEN=$RUN_TOKEN up=$(cut -d' ' -f1 /proc/uptime)" > /dev/pmsg0 2>/dev/null || true
+pmsg_checkpoint klog-relay-start || true
+ci_n=0
+for ci_s in /sys/devices/system/cpu/cpu*/cpuidle/state*/disable; do
+    test -w "$ci_s" || continue
+    case "$ci_s" in */state0/disable) ;; *) echo 1 > "$ci_s" 2>/dev/null && ci_n=$((ci_n + 1)) ;; esac
+done
+echo "BML_INIT CPUIDLE_DEEP_DISABLED count=$ci_n" > /dev/pmsg0 2>/dev/null || true
+(
+poll=0
+while test "$poll" -lt 45; do
+    blk_n=$(ls /sys/block 2>/dev/null | grep -c '^sd')
+    scs_n=$(ls /sys/class/scsi_host 2>/dev/null | wc -l)
+    ufs_n=$(ls /sys/bus/ufs/devices 2>/dev/null | wc -l)
+    read poll_up poll_idle < /proc/uptime || poll_up=0
+    echo "BML_INIT STORAGE_POLL n=$poll up=$poll_up block=$blk_n scsi=$scs_n ufs=$ufs_n" > /dev/pmsg0 2>/dev/null || true
+    stall_dump_if_needed storage_poll
+    sleep 2
+    poll=$((poll + 1))
+done
+echo "BML_INIT STORAGE_POLL_END n=$poll" > /dev/pmsg0 2>/dev/null || true
+) &
+echo "BML_INIT STORAGE_POLL_BG" > /dev/pmsg0 2>/dev/null || true
+heap_held=0
+echo "BML_INIT SKIP_UFS_BRANCH skip_ufs=$SKIP_UFS" > /dev/pmsg0 2>/dev/null || true
+echo "BML_INIT BEFORE_FIRST_MODULE up=$(cut -d' ' -f1 /proc/uptime)" > /dev/pmsg0 2>/dev/null || true
+module_failures=0
+while read module filename; do
+    if test "$module" = vdma_heap && test "$heap_held" != 1; then
+        echo "BML_INIT HEAP_HOLD_BEGIN up=$(cut -d' ' -f1 /proc/uptime)" > /dev/pmsg0 2>/dev/null || true
+        heap_device=
+        heap_count=0
+        for device in /sys/bus/platform/devices/*; do
+            test -r "$device/of_node/compatible" || continue
+            tr '\000' '\n' < "$device/of_node/compatible" | grep -Fxq 'qcom,dma-heaps' || continue
+            test ! -e "$device/driver" || finish 24 heap_driver_present
+            echo BML_diag_hold > "$device/driver_override" || finish 24 heap_override_write_failed
+            read override < "$device/driver_override" || finish 24 heap_override_read_failed
+            test "$override" = BML_diag_hold || finish 24 heap_override_mismatch
+            heap_device=$device
+            heap_count=$((heap_count + 1))
+            echo "BML_INIT HEAP_HOLD_DEVICE path=$device" > /dev/pmsg0 2>/dev/null || true
+        done
+        echo "BML_INIT HEAP_HOLD_END count=$heap_count up=$(cut -d' ' -f1 /proc/uptime)" > /dev/pmsg0 2>/dev/null || true
+        test "$heap_count" = 1 || finish 24 heap_count_invalid
+        echo "BML_INIT PRE_AUTOPROBE up=$(cut -d' ' -f1 /proc/uptime)" > /dev/pmsg0 2>/dev/null || true
+        read autoprobe < /sys/bus/platform/drivers_autoprobe || finish 24 autoprobe_read_failed
+        echo "BML_INIT POST_AUTOPROBE autoprobe=$autoprobe up=$(cut -d' ' -f1 /proc/uptime)" > /dev/pmsg0 2>/dev/null || true
+        test "$autoprobe" = 1 || finish 24 autoprobe_disabled
+        echo DMA_HEAPS_DEVICE_HELD_OTHER_PLATFORM_PROBING_ENABLED
+        heap_held=1
+    fi
+    if test -d /sys/module/"$module"; then
+        echo "PRESENT $module"
+    else
+        if test "$module" = qcom_soc_wdt; then
+            echo "SKIP_INSMOD $module"
+            pmsg_checkpoint skip-qcom-soc-wdt || true
+            continue
+        fi
+        if test "$module" = ufs_qcom && test "${SKIP_UFS:-0}" = 1; then
+            echo "SKIP_INSMOD $module SKIP_UFS=$SKIP_UFS"
+            echo "BML_INIT SKIP_UFS_QCOM up=$(cut -d' ' -f1 /proc/uptime)" > /dev/pmsg0 2>/dev/null || true
+            pmsg_checkpoint skip-ufs-qcom || true
+            continue
+        fi
+        if test "$module" = vdma_heap && test ! -d /sys/module/pie_driver; then
+            pmsg_checkpoint before-pie-driver || true
+            insmod /lib/modules/pie_driver.ko
+            pie_rc=$?
+            echo "LOAD pie_driver rc=$pie_rc"
+            echo "BML_INIT PIE_DRIVER_LOAD rc=$pie_rc" > /dev/pmsg0 2>/dev/null || true
+            pmsg_checkpoint after-pie-driver || true
+            usleep 100000 2>/dev/null || sleep 1
+        fi
+        if test "$module" = dwc3_msm; then
+            wait_suppliers
+        fi
+        if test "$module" = qcom_spmi_pmic; then
+            pmsg_checkpoint spmi-pmic-settle-before || true
+            usleep 500000 2>/dev/null || sleep 1
+            pmsg_checkpoint spmi-pmic-settle-after || true
+        fi
+        pmsg_checkpoint before || pmsg_fail
+        [ "$module" = ufs_qcom ] && pmsg_step insmod-begin
+        insmod /lib/modules/"$filename"
+        rc=$?
+        echo "LOAD $module rc=$rc"
+        [ "$module" = ufs_qcom ] && pmsg_step insmod-return rc=$rc
+        pmsg_checkpoint after || pmsg_fail
+        if test "$module" = phy_qcom_ufs_qmp_v4_canoe; then
+            read qmp_up qmp_idle < /proc/uptime || qmp_up=0
+            echo "BML_INIT UFS_QMP_GAP_PRE_DELAY up=$qmp_up" > /dev/pmsg0 2>/dev/null || true
+        fi
+        if test "$module" = ufs_qcom; then
+            pmsg_step sda-wait-begin
+            ufs_wait=0
+            while test "$ufs_wait" -lt 20; do
+                if test -d /sys/block/sda; then
+                    break
+                fi
+                usleep 100000 2>/dev/null || sleep 1
+                ufs_wait=$((ufs_wait + 1))
+            done
+            if test ! -d /sys/block/sda; then
+                ufs_dev=/sys/bus/platform/devices/1d84000.ufshc
+                ufs_bind=/sys/bus/platform/drivers/ufshcd-qcom/bind
+                ufs_bound=0
+                if test -L "$ufs_dev/driver" && test -e "$ufs_dev/driver"; then ufs_bound=1; fi
+                if test "$ufs_bound" = 0 && test -e "$ufs_dev" && test -w "$ufs_bind"; then
+                    echo "BML_INIT UFS_REPROBE_BEGIN reason=no_block_device driver=ufshcd-qcom" > /dev/pmsg0 2>/dev/null || true
+                    echo 1d84000.ufshc > "$ufs_bind" 2>/dev/null
+                    ufs_reprobe_rc=$?
+                    echo "BML_INIT UFS_REPROBE_DONE rc=$ufs_reprobe_rc" > /dev/pmsg0 2>/dev/null || true
+                    ufs_wait=0
+                    while test "$ufs_wait" -lt 20; do
+                        if test -d /sys/block/sda; then break; fi
+                        usleep 100000 2>/dev/null || sleep 1
+                        ufs_wait=$((ufs_wait + 1))
+                    done
+                else
+                    echo "BML_INIT UFS_REPROBE_SKIP bound=$ufs_bound device=$(test -e "$ufs_dev" && echo 1 || echo 0) bind_writable=$(test -w "$ufs_bind" && echo 1 || echo 0)" > /dev/pmsg0 2>/dev/null || true
+                fi
+            fi
+            pmsg_step sda-wait-done polls=$ufs_wait sda=$(test -d /sys/block/sda && echo 1 || echo 0)
+            pmsg_step settle-begin
+            usleep 500000 2>/dev/null || sleep 1
+            pmsg_step settle-done
+            read ufs_up ufs_idle < /proc/uptime || ufs_up=0
+            echo "BML_INIT UFS_SETTLED polls=$ufs_wait up=$ufs_up" > /dev/pmsg0 2>/dev/null || true
+            ufs_drv=$(readlink -f /sys/bus/platform/devices/1d84000.ufshc/driver 2>/dev/null || true)
+            ufs_drv=${ufs_drv##*/}
+            ufs_phy_drv=$(readlink -f /sys/bus/platform/devices/1d80000.ufsphy_mem/driver 2>/dev/null || true)
+            ufs_phy_drv=${ufs_phy_drv##*/}
+            echo "BML_INIT UFS_POST_DRV ufshc=${ufs_drv:-none} ufsphy=${ufs_phy_drv:-none}" > /dev/pmsg0 2>/dev/null || true
+            pmsg_step sysfs-snapshot-begin
+            emit_sysfs_diag_snapshot after-ufs
+            pmsg_step sysfs-snapshot-done
+            pmsg_step storage-inventory-begin
+            storage_inventory_once after-ufs
+            pmsg_step storage-inventory-end
+            pmsg_step super-ro-call-begin
+            super_ro_read_probe after-ufs 1
+            pmsg_step super-ro-call-end
+            pmsg_step erofs-begin
+            erofs_ro_mount_probe after-ufs vendor_dlkm_a loop0 9165602816 lib/modules/modules.dep
+            pmsg_step erofs-end
+        fi
+        usleep 100000 2>/dev/null || sleep 1
+        if test "$module" = phy_qcom_ufs_qmp_v4_canoe; then
+            read qmp_up qmp_idle < /proc/uptime || qmp_up=0
+            echo "BML_INIT UFS_QMP_GAP_POST_DELAY up=$qmp_up" > /dev/pmsg0 2>/dev/null || true
+        fi
+        if test "$rc" -ne 0; then
+            module_failures=$((module_failures + 1))
+        fi
+    fi
+done < /module-load-order
+echo "MODULE_FAILURES=$module_failures"
+pmsg_checkpoint modules-complete || true
+storage_inventory_once modules-complete
+module=arm_smmu
+pmsg_checkpoint original-order-smmu || true
+rc=0
+smmu_drv=none
+if test -L /sys/bus/platform/devices/15000000.apps-smmu/driver && test -e /sys/bus/platform/devices/15000000.apps-smmu/driver; then
+    smmu_drv=$(readlink -f /sys/bus/platform/devices/15000000.apps-smmu/driver 2>/dev/null)
+    smmu_drv=${smmu_drv##*/}
+fi
+ssusb_drv=none
+if test -L /sys/bus/platform/devices/a600000.ssusb/driver && test -e /sys/bus/platform/devices/a600000.ssusb/driver; then
+    ssusb_drv=$(readlink -f /sys/bus/platform/devices/a600000.ssusb/driver 2>/dev/null)
+    ssusb_drv=${ssusb_drv##*/}
+fi
+read li_up li_idle < /proc/uptime || li_up=0
+echo "BML_INIT LATE_SMMU rc=$rc smmu=$smmu_drv ssusb=$ssusb_drv up=$li_up" > /dev/pmsg0 2>/dev/null || true
+emit_sysfs_diag_snapshot late-smmu
+storage_inventory_once late-smmu
+touch /tmp/pid1_done 2>/dev/null || true
+gadget_first
+echo "BML_INIT PID1_GADGET_RETURN" > /dev/pmsg0 2>/dev/null || true
+sleep 5
+echo "BML_INIT PID1_REBOOT_REQUEST" > /dev/pmsg0 2>/dev/null || true
+reboot -f
+while true; do sleep 60; done
