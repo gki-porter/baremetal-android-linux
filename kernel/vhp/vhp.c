@@ -40,6 +40,7 @@
 static unsigned long long start_pa;
 static unsigned long size_mb;
 static bool parse_cmdline;
+static char *cmdline;
 static bool ready;
 static bool added;
 static int add_rc = -EINVAL;
@@ -50,7 +51,9 @@ MODULE_PARM_DESC(start_pa, "Physical start address of the range to hot-add (0 = 
 module_param(size_mb, ulong, 0400);
 MODULE_PARM_DESC(size_mb, "Size of the range in MiB (must be a multiple of 128)");
 module_param(parse_cmdline, bool, 0400);
-MODULE_PARM_DESC(parse_cmdline, "Allow reading the size from the non-merge= command-line token");
+MODULE_PARM_DESC(parse_cmdline, "Allow reading the size from the nomerge= token in the cmdline parameter");
+module_param(cmdline, charp, 0400);
+MODULE_PARM_DESC(cmdline, "Optional kernel command line string passed from userspace (GKI does not export saved_command_line)");
 
 static bool vhp_has_token(const char *cmdline, const char *token)
 {
@@ -76,11 +79,11 @@ static int vhp_parse_command_line(void)
 
 	if (!parse_cmdline)
 		return 0;
-	if (!saved_command_line || !vhp_has_token(saved_command_line, "vhp")) {
+	if (!cmdline || !vhp_has_token(cmdline, "vhp")) {
 		pr_info(VHP_TAG "not configured on command line\n");
 		return -ENODEV;
 	}
-	p = strstr(saved_command_line, "nomerge=");
+	p = strstr(cmdline, "nomerge=");
 	if (!p) {
 		pr_info(VHP_TAG "non-merge token missing\n");
 		return -ENODEV;
@@ -122,7 +125,7 @@ static int vhp_add_range(void)
 #ifdef CONFIG_MEMORY_HOTPLUG
 	pr_info(VHP_TAG "adding movable range [0x%llx, 0x%llx) (%lu MiB)\n",
 		start_pa, end, size_mb);
-	add_rc = add_memory(0, start_pa, size_bytes, 0);
+	add_rc = add_memory(0, start_pa, size_bytes, MHP_NONE);
 	if (add_rc) {
 		pr_err(VHP_TAG "add_memory failed at 0x%llx: %d\n", start_pa, add_rc);
 		return add_rc;
