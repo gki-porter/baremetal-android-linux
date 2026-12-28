@@ -1,0 +1,35 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Local calibration/hybrid runtime outputs (keep private, never commit)
+ota-profile.json
+ota-profile*.json
+device-blobs/
+blobs/
+*.log
+
+# Never commit proprietary firmware, kernel modules, images or archives
+*.ko
+*.bin
+*.mbn
+*.tlv
+*.so
+*.tar
+*.tar.gz
+*.tgz
+*.img
+*.dtb
+*.elf
+*.exe
+*.deb
+*.apk
+*.zip

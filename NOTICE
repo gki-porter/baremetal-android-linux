@@ -1,0 +1,18 @@
+BareMetal-Linux
+Copyright (c) BareMetal-Linux contributors
+
+This repository's userland framework, orchestrator, device profiles, tools,
+tests and documentation are licensed under the Apache License, Version 2.0
+(see LICENSE).
+
+Separate kernel-side components:
+Any standalone Linux kernel-side interfaces, headers, modules or patches
+that are used with or distributed alongside this framework are independent
+works and remain subject to the GNU General Public License, Version 2.0
+(GPL-2.0), as applicable. Nothing in the Apache License 2.0 grants rights to
+proprietary vendor firmware or to independently licensed kernel components.
+This repository intentionally contains no kernel binaries, kernel modules,
+vendor firmware, DTB files, disk/initrd images or other proprietary blobs.
+
+Third-party names and trademarks belong to their respective owners and are
+used only for identification and interoperability descriptions.

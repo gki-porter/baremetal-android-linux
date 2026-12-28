@@ -1,0 +1,421 @@
+# BareMetal-Linux reference device profile: vivo Pad6 Pro (PA2671 / DPD2540 / SM8850)
+# Everything device-specific lives here; core/ consumes this declaratively.
+schema: 1
+
+device:
+  id: vivo-pad6-pro-sm8850
+  vendor: vivo
+  model: vivo Pad6 Pro
+  model_ids: ["PA2671", "DPD2540"]
+  codename: PA2671
+  soc: SM8850
+  soc_family: qualcomm-sm8850
+  gpu: Adreno 840
+  arch: arm64
+  kernel_release: "6.12.58-android16-6-g0a092cc0037a-abogki521987229-4k"
+  gki: true
+
+memory:
+  # 16 GiB SKU memory map used by the four-gate layout checks.
+  kernel_span_addr: 0xe2400000
+  initrd_span_addr: 0xe4c20000
+  dtb_span_addr: 0xe5473000
+  aux_span_addr: 0xe5556000
+  dtb_span_bytes: 929792
+  initrd_expected_end: 0xe5472F1C
+  initrd_capacity_limit: 8728576
+  max_compressed_initrd: 8728348
+  max_uncompressed_initrd: 33554432
+  stock_ram_limit_end: 0xbd8000000
+  usable_ram_gib: 13.67
+  zram_gib: 4
+
+dtb:
+  # KGSL memory release is produced by a ledger-driven DTB patch.
+  patch_policy: kgsl_ledger
+  kgsl_mode: tier2_8c
+  dtb_filename: safe_kgsl_tier2_8c.dtb
+  dtb_magic: "0xd00dfeed"
+  require_bootargs_cpu_limit: false
+  kgsl_release_tier: tier2
+
+input:
+  touch_controller: thp2
+  touch_device_names:
+    - vivo_ts
+    - vivo_ts_fp
+    - vivo_ts_pen
+    - vivo_nvt_diff_touchscreen
+  never_grab:
+    - gpio-keys
+  pen_name: vivo_ts_pen
+  # THP2 touchscreen + active stylus: 139x139 units/mm on ABS_X / ABS_Y.
+  pen_resolution: 139
+  pen_axes: ["ABS_X", "ABS_Y"]
+  # THP2 raw touch frame is 25120 x 38400 (x10); the diff bridge reports the
+  # reference resolution 139 units/mm on the active stylus axes.
+  touch_max_x: 25119
+  touch_max_y: 38399
+  power_key_code: 116
+  power_primary_names:
+    - pmic_pwrkey
+    - pm8941_pwrkey
+  power_fallback_names:
+    - pmic_pwrkey
+    - pmic_resin
+    - pm8941_pwrkey
+    - pm8941_resin
+    - gpio-keys
+  clock_domain: CLOCK_MONOTONIC
+  long_press_seconds: 3.0
+  debounce_seconds: 0.08
+  dedup_window_seconds: 0.2
+  event_jitter_seconds: 0.05
+
+audio:
+  # WCD939x dual-mic on-demand capture bridge (zero idle CPU while unused).
+  profile: wcd939x-dual-mic
+  source_name: vivo_pad_mic
+  source_description: "vivo Pad6 Pro Microphones"
+  controls:
+    - {name: "TX_AIF1_CAP Mixer DEC1", value: "on"}
+    - {name: "TX_AIF1_CAP Mixer DEC2", value: "on"}
+    - {name: "TX DEC1 MUX", value: "SWR_MIC"}
+    - {name: "TX DEC2 MUX", value: "SWR_MIC"}
+    - {name: "TX SMIC MUX1", value: "SWR_MIC4"}
+    - {name: "TX SMIC MUX2", value: "SWR_MIC9"}
+    - {name: "ADC1 MUX", value: "CH1_AMIC1"}
+    - {name: "ADC4 MUX", value: "CH4_AMIC5"}
+    - {name: "TX3 MODE", value: "ADC_LP"}
+    - {name: "TX0 MODE", value: "ADC_LP"}
+    - {name: "ADC4 ChMap", value: "SWRM_TX3_CH2"}
+    - {name: "ADC1 ChMap", value: "SWRM_TX2_CH1"}
+    - {name: "ADC4_MIXER Switch", value: "on"}
+    - {name: "ADC1_MIXER Switch", value: "on"}
+    - {name: "AMIC5_MIXER Switch", value: "on"}
+    - {name: "AMIC1_MIXER Switch", value: "on"}
+    - {name: "ADC1 Volume", value: "8"}
+    - {name: "ADC4 Volume", value: "8"}
+  speaker_guard_controls:
+    - TFA_CHIP_SELECTOR
+    - stereo Profile
+    - SmartPA Switch
+    - stereo Stop
+  readonly_monitor_controls:
+    - TX_SWR_DMIC Enable
+    - TX_DEC1 Volume
+    - TX_DEC2 Volume
+  shims:
+    - libar_osal_shmem_db.so
+    - libatsdlsguard.so
+    - libagminittrace.so
+    - libagmcalllog.so
+    - libgslsendprobe.so
+    - libagmgate.so
+    - libmixeropen_plugin.so
+    - libpcmopen_plugin.so
+  fifo: /run/baremetal-linux/mic.fifo
+  runtime_dir: /run/baremetal-linux
+  producer: /opt/baremetal-audio/bin/agm_mic_stream
+  agm_lib: /opt/baremetal-audio/lib
+  pcm_shim: /opt/baremetal-audio/lib/libpcmopen_plugin.so
+  be_shim: /opt/baremetal-audio/lib/libagmbech2.so
+  card: 100
+  device: 101
+  rate: 48000
+  channels: 2
+  control_card: "0"
+  intf: CODEC_DMA-LPAIF_RXTX-TX-3
+  dkv: "0xA3000001"
+  skv: "0xB1000001"
+  backend_conf: /etc/backend_conf.xml
+  idle_stop_s: 3.0
+  fifo_wait_s: 5.0
+  sleep_locks:
+    - /tmp/baremetal-s2idle.lock
+    - /proc/1/root/tmp/baremetal-s2idle.lock
+    - /proc/1/root/mnt/alpine/tmp/baremetal-s2idle.lock
+
+thermal:
+  # Verified reference-device policy:
+  #   - warning at 82 C; critical latch at 93 C (3 scans) triggers safe return.
+  #   - independent battery protection at 55 C.
+  #   - CPU >= 75 C or GPU >= 65 C actively enters THERMAL_COOL.
+  #   - hysteresis recovery to SAFE_DYNAMIC only when CPU <= 68 C and GPU <= 58 C.
+  warning_c: 82.0
+  critical_c: 93.0
+  battery_limit_c: 55.0
+  hysteresis_c: 5.0
+  critical_debounce_scans: 3
+  unsafe_markers:
+    - bcl
+    - vbat
+    - ibat
+    - cpu-hw-trip
+    - hw-trip
+  dynfreq:
+    safe_tier: SAFE_DYNAMIC
+    tiers:
+      SAFE_DYNAMIC:
+        governor: schedutil
+        cpu: {policy0: 2496000, policy6: 3129600}
+        gpu: {level: 6, freq_hz: 726000000, mhz: 726}
+      BOOST_DYNAMIC:
+        governor: schedutil
+        cpu: {policy0: 3033600, policy6: 3763200}
+        gpu: {level: 5, freq_hz: 826000000, mhz: 826}
+      IDLE_DYNAMIC:
+        governor: schedutil
+        cpu: {policy0: 1900800, policy6: 1977600}
+        gpu: {level: 11, freq_hz: 422000000, mhz: 422}
+      THERMAL_COOL:
+        governor: schedutil
+        cpu: {policy0: 1900800, policy6: 1977600}
+        gpu: {level: 11, freq_hz: 422000000, mhz: 422}
+    experiments:
+      cpu0_2611:
+        governor: schedutil
+        cpu: {policy0: 2611200, policy6: 3129600}
+        gpu: {level: 6, freq_hz: 726000000, mhz: 726}
+      cpu6_3398:
+        governor: schedutil
+        cpu: {policy0: 2496000, policy6: 3398400}
+        gpu: {level: 6, freq_hz: 726000000, mhz: 726}
+      gpu_826:
+        governor: schedutil
+        cpu: {policy0: 2496000, policy6: 3129600}
+        gpu: {level: 5, freq_hz: 826000000, mhz: 826}
+      combo_mid:
+        governor: schedutil
+        cpu: {policy0: 2611200, policy6: 3398400}
+        gpu: {level: 5, freq_hz: 826000000, mhz: 826}
+    limits:
+      cpu_temp_limit_c: 65.0
+      gpu_temp_limit_c: 60.0
+      shadow_temp_limit_c: 68.0
+      # CPU >= 75 C or GPU >= 65 C -> THERMAL_COOL (active down-step).
+      thermal_step_down_cpu_c: 75.0
+      thermal_step_down_gpu_c: 65.0
+      # CPU <= 68 C AND GPU <= 58 C -> hysteresis recovery to SAFE_DYNAMIC.
+      thermal_recover_cpu_c: 68.0
+      thermal_recover_gpu_c: 58.0
+      bcl_delay_s: 35.0
+      low_cpu_pct: 12.0
+      low_gpu_pct: 10.0
+      low_load_hold_s: 15.0
+      boost_cpu_demand: 50.0
+      boost_gpu_demand: 50.0
+      default_interval_s: 1.0
+      max_state_gap_s: 300.0
+    max_lease_seconds: 300.0
+    telemetry_stale_s: 3.0
+    readback_poll_attempts: 5
+    readback_poll_delay_s: 0.05
+    status_rel: run/baremetal-linux/dynfreq-status.json
+    lease_rel: run/baremetal-linux/dynfreq-lease.json
+    bcl_ready_json_rel: run/baremetal-linux/bcl-ready.json
+    bcl_ready_text_rel: run/baremetal-linux/bcl-ready-up
+    perf_third_shot_rel: run/baremetal-linux/perf-third-shot.json
+
+power:
+  runtime_dir: /run/baremetal-linux
+  powerkey_log: /run/baremetal-linux/powerkey.log
+  backlight_path: /sys/class/backlight/panel0-backlight
+  dpms_path: /sys/class/drm/card0-DSI-1/dpms
+  screen_off_modes: ["brightness", "dpms"]
+  screen_off_mode: brightness
+  wake_default_brightness: 1800
+  wake_suppress_seconds: 3.0
+  lock_stale_seconds: 30.0
+  result_filename: s2idle-result.json
+  saved_brightness_filename: saved_brightness
+  screen_off_filename: screen_off
+  s2idle:
+    helper: /usr/local/bin/baremetal-sleep.sh
+    lock_dir: /tmp/baremetal-s2idle.lock
+    udc_path: /sys/class/udc/a600000.dwc3/state
+    usb_online_path: /sys/class/power_supply/usb/online
+    process_names: ["baremetal-sleep.sh", "baremetal-sleep"]
+
+desktop:
+  health_check:
+    tool_name: baremetal-health-check
+    pen_name: vivo_ts_pen
+    processes: ["kwin_wayland", "plasmashell", "maliit-keyboard", "fcitx5", "hexagonrpcd"]
+    cpufreq_policies: ["policy0", "policy6"]
+    kgsl_base: sys/class/kgsl/kgsl-3d0
+    dynfreq_status_rel: run/baremetal-linux/dynfreq-status.json
+    json_limit_bytes: 65536
+    dynfreq_limit_bytes: 1048576
+  pen_res_fix:
+    target_name: vivo_ts_pen
+    resolution: 139
+    tool_name: baremetal-pen-res-fix
+  autobright:
+    ctl_candidates:
+      - /usr/local/bin/baremetal-sensors-ctl
+      - /usr/bin/baremetal-sensors-ctl
+    env_override: BML_SENSORS_CTL
+    ctl_name: baremetal-sensors-ctl
+    tool_name: baremetal-autobright-toggle
+
+handoff:
+  return_reason_dir: /run/baremetal-linux
+  zram_state_dir: /run/baremetal-linux/zram
+  pmsg_path: /dev/pmsg0
+  handoff_prefix: bml-return
+  alpine_prefix: mnt/alpine
+  m3_data_mount: /mnt/m3-persist
+  timers:
+    cutoff: 1400
+    session: 1450
+    stable: 600
+    soft: 2280
+    hard: 2400
+    manual_hard: 86400
+  teardown_budget_s: 30.0
+  proof_steps:
+    - loop_detached
+    - home_restored
+    - owned_mounts_gone
+    - persistent_storage_clean
+    - same_boot
+    - services_stopped
+    - zram_clean
+  owned_services:
+    - volkey
+    - bt-gate
+    - wifi-gate-waiter
+
+orchestrator:
+  state_root: /data/adb/baremetal-linux
+  run_marker_prefix: bml
+  approval_lifetime_s: 60.0
+  timers:
+    cutoff: 1400
+    session: 1450
+    stable: 600
+    soft: 2280
+    hard: 2400
+    manual_hard: 86400
+  gates:
+    expected_tables_used: 5
+    expected_published: 448
+    expected_result: prep-checks-ok
+    expected_install_rc: 23130
+    require_entry_checks: true
+    require_same_boot: true
+  preflight:
+    expected_models: ["PA2671", "DPD2540"]
+    expected_devices: ["PA2671", "DPD2540"]
+    expected_slot: "_b"
+    expected_cpu_online: "0-7"
+    selinux_context: "u:r:ksu:s0"
+    expected_tainted: "4608"
+    root_routes: ["su", "su-w"]
+    battery_min_level: 20
+    battery_max_level: 100
+    battery_temp_min_tenths: -400
+    battery_temp_max_tenths: 400
+    project_modules: ["stageb", "stagec", "kexec", "simple_sys", "mdss_bcr"]
+    kgsl_runtime_allowed: ["suspended", "unsupported", "active", "resuming"]
+    kgsl_runtime_path: /sys/class/kgsl/kgsl-3d0/power/runtime_status
+    kgsl_power_control_path: /sys/class/kgsl/kgsl-3d0/power/control
+    required_checks:
+      - su_route
+      - uid_root
+      - selinux_context
+      - intended_model
+      - avb_green
+      - locked_1
+      - enforcing
+      - boot_completed_1
+      - panic_on_oops_1
+      - bluetooth_on_0
+      - modules_0
+      - wakealarm_empty
+      - cpus_expected
+      - slot_expected
+      - bootsha16_valid
+      - kgsl_present
+      - kgsl_runtime_allowed
+      - battery_level_ok
+      - tainted_expected
+    required_passed: 19
+  storage:
+    carrier_path: /data/gsi/baremetal-linux/nopc-live.img
+    descriptor_path: /data/gsi/baremetal-linux/carrier.json
+    partition_block: /dev/block/by-name/userdata
+    partition_sys: /sys/class/block/sda29
+    guard_prefix: BML-NOPC-GUARD-
+    descriptor_kind: baremetal-nopc-live
+    package_member_prefix: bml-package
+    carrier_bytes: 67108864
+    guard_bytes: 1048576
+    payload_offset: 1048576
+    image_size: 17179869184
+    sector_bytes: 4096
+    max_fiemap_extents: 4096
+  initrd:
+    max_compressed_bytes: 8728348
+    max_uncompressed_bytes: 33554432
+    forbidden_members:
+      - usr/bin/python3.14
+      - /usr/bin/python3.14
+      - bml/python
+      - legacy-overlay.tar.gz
+      - legacy-session.sh
+      - legacy-safe-return
+    nopc_members:
+      - carrier.json
+      - launch-seed.json
+      - local-bootstrap.sh
+      - READY
+    diag_obs_member: nopc/DIAG_OBS
+    descriptor_kind: baremetal-nopc-live
+    seed_filename: launch-seed.json
+  kgsl:
+    ledger_module: ram16g_ro_ledger
+    ledger_proc: /proc/ram16g_ro_ledger
+    expected_kernel: "6.12.58-android16-6-g0a092cc0037a-abogki521987229-4k"
+    ledger_ko_sha256: a66b705a39af78af734aea88556c4e82cdb6aaa8f9a39b0eac55d9e02ab4abea
+    required_loaded_modules: ["mem_buf_dev", "qcom_iommu_util"]
+
+bt8m:
+  firmware_root: /opt/baremetal-linux/bt8m
+  firmware_dirs: ["peri", "main"]
+  firmware_files:
+    - main/brhbcscal20.bin
+    - main/brhbtfw20.mbn
+    - main/brhbtfw20.tlv
+    - main/brhbtfw20.ver
+    - main/brhbtnv20.b2e
+    - main/brhbtnv20.b34
+    - main/brhbtnv20.b35
+    - main/brhbtnv20.b36
+    - main/brhbtnv20.b37
+    - main/brhbtnv20.b38
+    - main/brhbtnv20.b39
+    - main/brhbtnv20.b3e
+    - main/brhbtnv20.b41
+    - main/brhbtnv20.b44
+    - main/brhbtnv20.b46
+    - main/brhbtnv20.b47
+    - main/brhbtnv20.bin
+    - peri/brhperifw20.mbn
+    - peri/brhperifw20.tlv
+    - peri/brhperifw20.ver
+    - peri/brhperinv20.b43
+    - peri/brhperinv20.b45
+    - peri/brhperinv20.bin
+    - peri/gngperifw20.mbn
+    - peri/gngperifw20.tlv
+    - peri/gngperinv20.b43
+    - peri/gngperinv20.b45
+    - peri/gngperinv20.bin
+    - peri/tmel_peach_10.elf
+    - peri/tmel_peach_20.elf
+  expected_count: 30
+  expected_bytes: 1026143
+  gate_baud: 115200
+  staging_dir: /opt/baremetal-linux/bt8m

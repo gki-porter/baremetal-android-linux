@@ -1,0 +1,352 @@
+# ============================================================================
+# BareMetal-Linux 新设备适配模板 / New Device Profile Template
+# 适用：Qualcomm Android GKI 6.x 平板与手机；待移植目标 SoC：
+#   SM8750 / SM8650 / SM8550 及后续 SoC
+# Scope: Qualcomm Android GKI 6.x tablets and phones; pending port targets:
+#   SM8750 / SM8650 / SM8550 and later SoCs
+#
+# 使用说明 / How to use:
+#   1. 复制本目录到 devices/<vendor-model>/。 / Copy this directory.
+#   2. 用你自己设备的只读提取结果替换所有示例值。 Replace every example value
+#      with data extracted read-only from your own device.
+#   3. 不要把任何闭源固件、内核模块、DTB 或 TAR 包提交到仓库。
+#      Never commit proprietary firmware, kernel modules, DTB or TAR files.
+#   4. 运行 python -m unittest tests.test_profile 验证 schema。
+#      Run the profile tests to validate the schema.
+# ============================================================================
+schema: 1
+
+device:
+  # 必填：小写 slug，用于目录名与日志 / Required: lowercase slug used in logs.
+  id: template-qcom-gki
+  vendor: "Qualcomm Reference"          # 厂商 / Vendor
+  model: "GKI Template Device"          # 市场型号 / Marketing model
+  # 来自 getprop ro.product.model / ro.product.device 的匹配列表
+  # Values reported by getprop ro.product.model and ro.product.device
+  model_ids: ["TEMPLATE-GKI"]
+  codename: "template"
+  soc: "SM8650"                         # 待移植目标 / pending target: SM8750, SM8650 or SM8550
+  soc_family: "qualcomm-gki"
+  gpu: "Adreno 750"                     # 示例 / example: Adreno 750 or 840
+  arch: arm64
+  # 必填：uname -r 的完整内核版本 / Full kernel release from uname -r
+  kernel_release: "6.12.0-android16-gki"
+  gki: true
+
+memory:
+  # 内核/initrd/DTB 在物理内存中的窗口；来自 /proc/iomem 与启动布局取证。
+  # Physical memory windows from /proc/iomem and the validated boot layout.
+  # 必须满足 kernel < initrd < dtb 且 initrd_expected_end < dtb_span_addr。
+  # The validator enforces kernel < initrd < dtb and initrd_end < dtb span.
+  kernel_span_addr: 0x90000000
+  initrd_span_addr: 0xa0000000
+  dtb_span_addr: 0xb0000000
+  aux_span_addr: 0xb2000000
+  dtb_span_bytes: 2097152
+  initrd_expected_end: 0xa0800000
+  initrd_capacity_limit: 8388608
+  max_compressed_initrd: 8388608
+  max_uncompressed_initrd: 33554432
+  stock_ram_limit_end: 0x800000000
+  usable_ram_gib: 8.0
+  zram_gib: 4
+
+dtb:
+  # 可选策略 / Allowed policies: kgsl_ledger | vendor_ledger | none
+  patch_policy: none
+  kgsl_mode: generic                    # KGSL 内存回收模式 / ledger mode
+  dtb_filename: device.dtb
+  dtb_magic: "0xd00dfeed"
+  require_bootargs_cpu_limit: false
+  kgsl_release_tier: none
+
+input:
+  # /proc/bus/input/devices 中的触控设备名称（按名称匹配，禁止写死 event 编号）
+  # Touch device names from /proc/bus/input/devices (never hard-code eventN).
+  touch_device_names:
+    - example_touchscreen
+  never_grab:
+    - gpio-keys                          # 永不抓取的非触控节点 / never grab
+  pen_name: example_pen                 # 主动笔 input 名称 / stylus name
+  pen_resolution: 100                   # EVIOCSABS 分辨率 units/mm
+  pen_axes: ["ABS_X", "ABS_Y"]
+  touch_max_x: 4095
+  touch_max_y: 4095
+  power_key_code: 116                   # KEY_POWER
+  # 电源键节点名优先顺序；先用主 PMIC 名，再回退备用列表。
+  # Power-key name priority: authoritative PMIC names first, then fallbacks.
+  power_primary_names:
+    - pmic_pwrkey
+  power_fallback_names:
+    - pmic_pwrkey
+    - pmic_resin
+    - gpio-keys
+  clock_domain: CLOCK_MONOTONIC         # 唯一允许的事件时钟域 / only clock
+  long_press_seconds: 3.0
+  debounce_seconds: 0.08
+  dedup_window_seconds: 0.2
+  event_jitter_seconds: 0.05
+
+audio:
+  # 按你的音频 DSP/编解码器填写；空列表表示尚未配置采集控制。
+  # Fill from your own audio topology; an empty list means no controls yet.
+  profile: generic-pipewire
+  source_name: baremetal_mic
+  source_description: "BareMetal Linux Microphones"
+  controls:
+    - {name: "Example Capture Switch", value: "on"}
+  speaker_guard_controls: []
+  readonly_monitor_controls: []
+  shims: []
+  fifo: /run/baremetal-linux/mic.fifo
+  runtime_dir: /run/baremetal-linux
+  producer: /opt/baremetal-audio/bin/agm_mic_stream
+  agm_lib: /opt/baremetal-audio/lib
+  pcm_shim: /opt/baremetal-audio/lib/libpcmopen_plugin.so
+  be_shim: /opt/baremetal-audio/lib/libagmbech2.so
+  card: 100
+  device: 101
+  rate: 48000
+  channels: 2
+  control_card: "0"
+  intf: CODEC_DMA-LPAIF_RXTX-TX-3
+  dkv: "0xA3000001"
+  skv: "0xB1000001"
+  backend_conf: /etc/backend_conf.xml
+  idle_stop_s: 3.0
+  fifo_wait_s: 5.0
+  sleep_locks:
+    - /tmp/baremetal-s2idle.lock
+    - /proc/1/root/tmp/baremetal-s2idle.lock
+    - /proc/1/root/mnt/alpine/tmp/baremetal-s2idle.lock
+
+thermal:
+  # 温控阈值（摄氏度）；必须满足 warning < critical 且 hysteresis < warning。
+  # Configurable Celsius thresholds; warning must be below critical.
+  warning_c: 82.0
+  critical_c: 93.0
+  battery_limit_c: 55.0
+  hysteresis_c: 5.0
+  critical_debounce_scans: 3
+  # 这些 zone 是 PMIC/硬件诊断描述符，不能读 temp 文件 / unsafe zone markers.
+  unsafe_markers: ["bcl", "vbat", "ibat", "cpu-hw-trip", "hw-trip"]
+  dynfreq:
+    # 调频档位：必须包含 safe_tier；cpu 键为 cpufreq policy，值为上限 kHz。
+    # Frequency tiers: safe_tier is required; cpu keys are cpufreq policies (kHz).
+    safe_tier: SAFE_DYNAMIC
+    tiers:
+      SAFE_DYNAMIC:
+        governor: schedutil
+        cpu: {policy0: 2000000, policy6: 2400000}
+        gpu: {level: 6, freq_hz: 600000000, mhz: 600}
+      IDLE_DYNAMIC:
+        governor: schedutil
+        cpu: {policy0: 1200000, policy6: 1500000}
+        gpu: {level: 10, freq_hz: 300000000, mhz: 300}
+    experiments: {}
+    limits:
+      cpu_temp_limit_c: 65.0
+      gpu_temp_limit_c: 60.0
+      shadow_temp_limit_c: 68.0
+      thermal_step_down_cpu_c: 75.0
+      thermal_step_down_gpu_c: 65.0
+      thermal_recover_cpu_c: 68.0
+      thermal_recover_gpu_c: 58.0
+      bcl_delay_s: 35.0
+      low_cpu_pct: 12.0
+      low_gpu_pct: 10.0
+      low_load_hold_s: 15.0
+      boost_cpu_demand: 50.0
+      boost_gpu_demand: 50.0
+      default_interval_s: 1.0
+      max_state_gap_s: 300.0
+    max_lease_seconds: 300.0
+    telemetry_stale_s: 3.0
+    readback_poll_attempts: 5
+    readback_poll_delay_s: 0.05
+    status_rel: run/baremetal-linux/dynfreq-status.json
+    lease_rel: run/baremetal-linux/dynfreq-lease.json
+    bcl_ready_json_rel: run/baremetal-linux/bcl-ready.json
+    bcl_ready_text_rel: run/baremetal-linux/bcl-ready-up
+    perf_third_shot_rel: run/baremetal-linux/perf-third-shot.json
+
+power:
+  runtime_dir: /run/baremetal-linux
+  powerkey_log: /run/baremetal-linux/powerkey.log
+  backlight_path: /sys/class/backlight/panel0-backlight
+  dpms_path: /sys/class/drm/card0-DSI-1/dpms
+  screen_off_modes: ["brightness", "dpms"]
+  screen_off_mode: brightness
+  wake_default_brightness: 1800
+  wake_suppress_seconds: 3.0
+  lock_stale_seconds: 30.0
+  result_filename: s2idle-result.json
+  saved_brightness_filename: saved_brightness
+  screen_off_filename: screen_off
+  s2idle:
+    helper: /usr/local/bin/baremetal-sleep.sh
+    lock_dir: /tmp/baremetal-s2idle.lock
+    # 留空字符串会禁用 s2idle 预检并回退到纯背光熄屏。
+    # An empty UDC path disables s2idle preflight and keeps brightness-only blanking.
+    udc_path: /sys/class/udc/example-udc/state
+    usb_online_path: /sys/class/power_supply/usb/online
+    process_names: ["baremetal-sleep.sh"]
+
+desktop:
+  health_check:
+    tool_name: baremetal-health-check
+    pen_name: example_pen
+    processes: ["kwin_wayland", "plasmashell", "maliit-keyboard"]
+    cpufreq_policies: ["policy0", "policy6"]
+    kgsl_base: sys/class/kgsl/kgsl-3d0
+    dynfreq_status_rel: run/baremetal-linux/dynfreq-status.json
+    json_limit_bytes: 65536
+    dynfreq_limit_bytes: 1048576
+  pen_res_fix:
+    target_name: example_pen
+    resolution: 100
+    tool_name: baremetal-pen-res-fix
+  autobright:
+    ctl_candidates:
+      - /usr/local/bin/baremetal-sensors-ctl
+      - /usr/bin/baremetal-sensors-ctl
+    env_override: BML_SENSORS_CTL
+    ctl_name: baremetal-sensors-ctl
+    tool_name: baremetal-autobright-toggle
+
+handoff:
+  return_reason_dir: /run/baremetal-linux
+  zram_state_dir: /run/baremetal-linux/zram
+  pmsg_path: /dev/pmsg0
+  handoff_prefix: bml-return
+  alpine_prefix: mnt/alpine
+  m3_data_mount: /mnt/m3-persist
+  timers:
+    cutoff: 1400
+    session: 1450
+    stable: 600
+    soft: 2280
+    hard: 2400
+    manual_hard: 86400
+  teardown_budget_s: 30.0
+  proof_steps:
+    - loop_detached
+    - home_restored
+    - owned_mounts_gone
+    - same_boot
+    - services_stopped
+    - zram_clean
+  owned_services:
+    - volkey
+    - bt-gate
+    - wifi-gate-waiter
+
+orchestrator:
+  state_root: /data/adb/baremetal-linux
+  run_marker_prefix: bml
+  approval_lifetime_s: 60.0
+  timers:
+    cutoff: 1400
+    session: 1450
+    stable: 600
+    soft: 2280
+    hard: 2400
+    manual_hard: 86400
+  gates:
+    # 四门禁期望值：首次适配后用你自己的 prepare 报告校准。
+    # Four-gate expectations: calibrate from your own prepare report.
+    expected_tables_used: 5
+    expected_published: 448
+    expected_result: prep-checks-ok
+    expected_install_rc: 23130
+    require_entry_checks: true
+    require_same_boot: true
+  preflight:
+    # 修改为你的设备型号 / Replace with your model and board identifiers.
+    expected_models: ["TEMPLATE-GKI"]
+    expected_devices: ["TEMPLATE-GKI"]
+    expected_slot: "_a"                # 或 "_b" / or "_b"
+    expected_cpu_online: "0-7"
+    selinux_context: "u:r:ksu:s0"      # 仅使用你自己合法已有的 root 环境
+    expected_tainted: "0"
+    root_routes: ["su", "su-w"]
+    battery_min_level: 20
+    battery_max_level: 100
+    battery_temp_min_tenths: -400
+    battery_temp_max_tenths: 400
+    project_modules: ["stageb", "stagec", "kexec", "simple_sys", "mdss_bcr"]
+    kgsl_runtime_allowed: ["suspended", "unsupported", "active", "resuming"]
+    kgsl_runtime_path: /sys/class/kgsl/kgsl-3d0/power/runtime_status
+    kgsl_power_control_path: /sys/class/kgsl/kgsl-3d0/power/control
+    required_checks:
+      - su_route
+      - uid_root
+      - selinux_context
+      - intended_model
+      - avb_green
+      - locked_1
+      - enforcing
+      - boot_completed_1
+      - panic_on_oops_1
+      - bluetooth_on_0
+      - modules_0
+      - wakealarm_empty
+      - cpus_expected
+      - slot_expected
+      - bootsha16_valid
+      - kgsl_present
+      - kgsl_runtime_allowed
+      - battery_level_ok
+      - tainted_expected
+    required_passed: 19
+  storage:
+    carrier_path: /data/gsi/baremetal-linux/nopc-live.img
+    descriptor_path: /data/gsi/baremetal-linux/carrier.json
+    partition_block: /dev/block/by-name/userdata
+    partition_sys: /sys/class/block/sda29
+    guard_prefix: BML-NOPC-GUARD-
+    descriptor_kind: baremetal-nopc-live
+    package_member_prefix: bml-package
+    carrier_bytes: 67108864
+    guard_bytes: 1048576
+    payload_offset: 1048576
+    image_size: 17179869184
+    sector_bytes: 4096
+    max_fiemap_extents: 4096
+  initrd:
+    max_compressed_bytes: 8388608
+    max_uncompressed_bytes: 33554432
+    forbidden_members:
+      - usr/bin/python3.14
+      - /usr/bin/python3.14
+      - bml/python
+      - legacy-overlay.tar.gz
+      - legacy-session.sh
+      - legacy-safe-return
+    nopc_members:
+      - carrier.json
+      - launch-seed.json
+      - local-bootstrap.sh
+      - READY
+    diag_obs_member: nopc/DIAG_OBS
+    descriptor_kind: baremetal-nopc-live
+    seed_filename: launch-seed.json
+  kgsl:
+    ledger_module: ram16g_ro_ledger
+    ledger_proc: /proc/ram16g_ro_ledger
+    expected_kernel: "6.12.0-android16-gki"
+    ledger_ko_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    required_loaded_modules: ["mem_buf_dev", "qcom_iommu_util"]
+
+bt8m:
+  # 蓝牙 8M 固件清单只列名称与数量；二进制固件必须由用户在本地提取。
+  # Only names/counts are listed; binary firmware stays on the user's device.
+  firmware_root: /opt/baremetal-linux/bt8m
+  firmware_dirs: ["peri", "main"]
+  firmware_files:
+    - main/example-firmware.bin
+    - peri/example-firmware.bin
+  expected_count: 2
+  expected_bytes: 1024
+  gate_baud: 115200
+  staging_dir: /opt/baremetal-linux/bt8m
