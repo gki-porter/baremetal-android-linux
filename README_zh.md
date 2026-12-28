@@ -15,6 +15,19 @@
 
 ---
 
+## 明确适用机型与已实测系统版本
+
+| 项目 | 已实测验证的精确规格 |
+|---|---|
+| **参考机型** | **vivo Pad6 Pro**（型号 `PA2671` / 代号 `DPD2540`，16 GB 内存版） |
+| **芯片 / GPU** | **高通骁龙 8 至尊版 Gen 5（`SM8850`）** / **Adreno 840v2** |
+| **实测安卓版本** | **Android 16** — `DPD2540_A_16.0.13.3.W10`（`BP2A.250605.031.A3`） |
+| **实测原厂内核** | `6.12.58-android16-6-g0a092cc0037a-abogki521987229-4k`（Android 16 GKI，4 KiB 页） |
+| **Bootloader 状态** | **保持锁定**（`flash.locked=1`、`Verified Boot: green`、`SELinux: Enforcing`） |
+| **其他版本 / 其他机型** | 同机型不同 OTA 版本 → 用 `tools/ota_calibrate/` 重校准即可（原生 Linux 侧 90%+ 复用）；其他高通 GKI 6.x 设备（`SM8850`/`SM8750`/`SM8650`/`SM8550`）→ 参照 `devices/_template-qcom-gki/` 与 [移植指南](docs/PORTING_GUIDE_zh.md) |
+
+---
+
 ## 真机实测硬核数据（首个参考机型：vivo Pad6 Pro / 骁龙 8 至尊版 Gen 5 `SM8850`）
 
 | **3.8K @ 120 Hz** | **Vulkan 1.4** | **13.67 GiB** | **120 FPS** |
@@ -112,14 +125,16 @@
 为了对开源社区完全诚实、可追溯，明确区分以下三层范围：
 
 1. **参考机实机已验证成果**：上表中标注为 **L4 / L3 / L2** 的各项能力均已在锁 Bootloader 的 **vivo Pad6 Pro（`PA2671` / `DPD2540` / `SM8850` / Linux `6.12.58` GKI）** 上实机验证；标注为 **L1** 的最新 `FIX738` 电源键统一时钟域与手动返航清理改进已完成离线单测，正待实机长测闭环。
-2. **本开源仓库直接交付的代码与工具**：
-   - 设备无关核心层（`core/`）：零依赖 `device.yaml` 校验器、四门禁/存储/initrd/回执编排器、统一 `CLOCK_MONOTONIC` 电源键管理、触摸防误触、主动温控与动态调频守护、零空载 CPU PipeWire 麦克风桥接、安全返航清理引擎、只读系统体检与主动笔分辨率修复。
-   - 参考机型适配层（`devices/vivo-pad6-pro-sm8850/`）：完整 `device.yaml`、KGSL/DTB 工具、`boot-linux.sh` 与电脑端一键部署脚本 `deploy-from-pc.py`，以及通用新机型模板（`devices/_template-qcom-gki/`）。
-   - 跨设备与 OTA 工具（`tools/blob_extractor/`、`tools/ota_calibrate/`、`tools/diagnostics/decode_pstore.py`）与全量离线单测 + 隐私/闭源合规扫描 CI 套件（`tests/`）。
-3. **复现所需的用户侧本机资产（不随仓库分发）**：
+2. **本开源仓库直接交付的完整工程代码与构建器（`v0.2.0-preview`）**：
+   - **设备无关核心层（`core/`）**：零依赖 `device.yaml` 校验器、四门禁/存储/initrd/回执编排器、统一 `CLOCK_MONOTONIC` 电源键管理、触摸防误触、主动温控与动态调频守护、零空载 CPU PipeWire 麦克风桥接、安全返航清理引擎、只读系统体检与主动笔分辨率修复。
+   - **开源硬件桥接 C 源码（`bridges/`）**：`touch/vts_thp_uinput.c`、`touch/nvt_diff_uinput.c`、`display/libdrm_duallm_kde.c` 及交叉编译 `Makefile`（支持 `CROSS_COMPILE=aarch64-linux-gnu-` 一键编译）。
+   - **完整参考机型与 No-PC 本地运行时（`devices/vivo-pad6-pro-sm8850/`）**：`device.yaml`、完整脱敏的 No-PC Stage C / KGSL 本地运行时（`runtime/backend.py`、`runtime/main.py`、`runtime/vivo-nopc-boot`、`runtime/tools/kgsl/`、`runtime/tools/stage_c/`）、`boot-linux.sh`，以及电脑端部署脚本（`deploy-from-pc.py` 自动部署完整运行时与 `vivo-nopc-boot`，支持 `--package` 与 `--rootfs` 校验推送），并附通用新机型模板（`devices/_template-qcom-gki/`）。
+   - **可复现本地构建与跨设备工具（`tools/`）**：确定性本地发布包组装器（`tools/release_builder/build_release_tar.py`，支持 `--original-init`、`--require-original-init` 与 `--verify-double-build` 双构建逐字节校验）、纯净零隐私 Alpine/Debian ARM64 KDE Plasma 6 根文件系统构建脚本（`tools/rootfs_builder/build_kde_rootfs.sh`）、只读固件提取脚本（`tools/blob_extractor/`）、OTA 基线校准工具（`tools/ota_calibrate/`）、`pstore` 崩溃解码工具（`tools/diagnostics/decode_pstore.py`），以及全量离线单测与隐私/闭源合规扫描 CI 套件（`tests/`）。
+3. **实机热切前所需的用户侧本机前置条件（不随仓库分发）**：
    - 用户自主拥有的合法 root 环境（`su` / KernelSU / Magisk——**本仓库不含任何提权或绕过安全启动代码**，详见 [SECURITY.md](SECURITY.md)）；
-   - 通过 `tools/blob_extractor/extract_device_blobs.sh` 在用户自己设备上只读提取的厂商固件与拓扑快照；
-   - 对应的 ARM64 Linux 桌面根文件系统（Alpine/Debian KDE Plasma 6）及与目标 Android GKI 版本匹配的本地运行时包。
+   - 平板端可用的 Android Python 3 运行时（例如 `/data/adb/vivo-native/runtime/usr/bin/python3` 或系统 `python3`），用于在设备本地执行 `--provision-carrier`、`--stage-only` 与 `--boot`；
+   - 通过 `tools/blob_extractor/extract_device_blobs.sh` 在用户自己设备上只读提取的原厂固件，以及放置在 `/data/adb/vivo-native/releases/current/` 下与目标 Android 16 `6.12.58` 版本匹配的本地 M3 元数据与 Stage C/initrd 资产（`manifest.json`、`bounded-view.json`、`m3-verify.json`、`daily-initrd-template.cpio.gz` / `initrd-m3-ext4.cpio.gz`、`local-bootstrap.sh`、`original-init` 及对应签名校验资产）；
+   - 在用户自己电脑上由上述脚本编译/生成的硬件桥二进制（`make -C bridges`）、纯净 KDE Plasma 6 根文件系统镜像（`tools/rootfs_builder/build_kde_rootfs.sh`）与本地发布包 `release.tar`（`tools/release_builder/build_release_tar.py --original-init <path> --require-original-init`）。
 
 ---
 
@@ -132,15 +147,29 @@ cd baremetal-android-linux
 python3 -m unittest discover -s tests -p "test_*.py"
 ```
 
-### 2. 同设备同版本一键部署（vivo Pad6 Pro / `SM8850` / `6.12.58`）
+### 2. 同设备同版本本地自构建与部署（vivo Pad6 Pro `PA2671` / `SM8850` / `DPD2540_A_16.0.13.3.W10` / `6.12.58`）
 ```bash
-# 仅预览部署计划（零设备操作）：
-python3 devices/vivo-pad6-pro-sm8850/deploy-from-pc.py --dry-run
+# 第 1 步：交叉编译开源硬件桥接程序到 bridges/build/（Linux / ARM64 环境）：
+make -C bridges CROSS_COMPILE=aarch64-linux-gnu-
 
-# 面向全新同款 vivo Pad6 Pro 的一键部署（自动校验绿锁与不变量、本机提取只读固件、
-# 推送完整控制器与 bml-boot / /sdcard/boot-linux.sh，传入 --package 时自动写入载体并跑通四门禁）：
-python3 devices/vivo-pad6-pro-sm8850/deploy-from-pc.py --package /path/to/your-release.tar
+# 第 2 步：构建纯净零隐私 ARM64 KDE Plasma 6 根文件系统镜像（先 --dry-run 预览，再在 Linux 下构建）：
+sh tools/rootfs_builder/build_kde_rootfs.sh --dry-run
+sudo sh tools/rootfs_builder/build_kde_rootfs.sh --output ./out/kde-rootfs.img
+
+# 第 3 步：在本地组装确定性、全员 SHA-256 锁定的 release.tar（传入本机 original-init）：
+python3 tools/release_builder/build_release_tar.py \
+  --out ./out/release.tar \
+  --original-init /path/to/your-original-init \
+  --require-original-init \
+  --bridges-dir ./bridges/build \
+  --verify-double-build
+
+# 第 4 步：预览部署计划（零设备写入），就绪前置后部署至同款同版本平板：
+python3 devices/vivo-pad6-pro-sm8850/deploy-from-pc.py --dry-run
+python3 devices/vivo-pad6-pro-sm8850/deploy-from-pc.py \
+  --package ./out/release.tar --rootfs ./out/kde-rootfs.img
 ```
+> `deploy-from-pc.py` 会自动校验原厂不变量（`locked=1`、`Verified Boot: green`、`SELinux: Enforcing`、`panic_on_oops=1`）、本机提取只读固件、经 `/data/local/tmp` 暂存安全安装完整 `runtime/` + `vivo-nopc-boot` + `/sdcard/boot-linux.sh`，并推送 `release.tar` 与 `kde-rootfs.img`；在设备端 Python 3 运行时与本机 M3/Stage C 资产就位后，自动完成载体灌装与 `--stage-only` 四门禁自检。
 
 ### 3. 移植到其它高通 / GKI 设备或适配新安卓 OTA 版本
 ```bash
@@ -162,6 +191,8 @@ cp -r devices/_template-qcom-gki devices/<vendor>-<model>-<soc>
 | 架构与安全设计 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | [docs/ARCHITECTURE_zh.md](docs/ARCHITECTURE_zh.md) |
 | **跨设备与安卓 OTA 移植指南** | [docs/PORTING_GUIDE.md](docs/PORTING_GUIDE.md) | [docs/PORTING_GUIDE_zh.md](docs/PORTING_GUIDE_zh.md) |
 | 硬件支持矩阵 | [docs/HARDWARE_MATRIX.md](docs/HARDWARE_MATRIX.md) | [docs/HARDWARE_MATRIX_zh.md](docs/HARDWARE_MATRIX_zh.md) |
+| 开源硬件桥接源码（THP2 与 Quad-LM） | [bridges/README.md](bridges/README.md) | [bridges/README_zh.md](bridges/README_zh.md) |
+| 纯净 KDE 根文件系统构建指南 | [tools/rootfs_builder/README.md](tools/rootfs_builder/README.md) | [tools/rootfs_builder/README_zh.md](tools/rootfs_builder/README_zh.md) |
 | 常见问题与已知限制 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | [docs/TROUBLESHOOTING_zh.md](docs/TROUBLESHOOTING_zh.md) |
 | 开发路线图（开机动画、极速切换等） | [docs/ROADMAP.md](docs/ROADMAP.md) | [docs/ROADMAP_zh.md](docs/ROADMAP_zh.md) |
 | 贡献指南 | [CONTRIBUTING.md](CONTRIBUTING.md) | [CONTRIBUTING_zh.md](CONTRIBUTING_zh.md) |

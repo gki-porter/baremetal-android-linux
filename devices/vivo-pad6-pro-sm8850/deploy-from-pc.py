@@ -11,23 +11,31 @@ Flow on a blank, matching device:
   2. Push tools/blob_extractor/extract_device_blobs.sh and extract hardware
      topology + firmware manifest read-only on the device.
   3. Deploy the complete controller code tree (core/profile.py,
-     core/orchestrator/* and devices/vivo-pad6-pro-sm8850/{device.yaml,
-     kgsl_dtb.py,ledger_parser.py}) into
-     /data/adb/vivo-native/controller/.
-  4. Generate and install executable /data/adb/vivo-native/bin/bml-boot
-     (prefers /data/adb/vivo-native/bin/python or /usr/bin/python3 to run
-     core.orchestrator.runner; supports an installed complete local runtime
-     at /data/adb/vivo-native/bin/vivo-nopc-boot).
-  5. Install and syntax-check /sdcard/boot-linux.sh and
-     /data/adb/vivo-native/boot-linux.sh (kernel wakelock + setsid).
-  6. With --package <release.tar>: push, verify SHA-256, check that the device
-     has an executable Python runtime and the complete local backend, then
-     run --provision-carrier and fail-closed four-gate --stage-only checks.
-     Missing device runtimes fail with an actionable error, never silently.
+      core/orchestrator/* and devices/vivo-pad6-pro-sm8850/{device.yaml,
+      kgsl_dtb.py,ledger_parser.py}) into
+      /data/adb/vivo-native/controller/.
+  4. Deploy the complete local No-PC runtime from
+      devices/vivo-pad6-pro-sm8850/runtime/ into
+      /data/adb/vivo-native/controller/ and install executable
+      /data/adb/vivo-native/bin/vivo-nopc-boot (chmod 0755).
+  5. Generate and install executable /data/adb/vivo-native/bin/bml-boot
+      (prefers /data/adb/vivo-native/bin/python or /usr/bin/python3 to run
+      core.orchestrator.runner; supports an installed complete local runtime
+      at /data/adb/vivo-native/bin/vivo-nopc-boot).
+  6. Install and syntax-check /sdcard/boot-linux.sh and
+      /data/adb/vivo-native/boot-linux.sh (kernel wakelock + setsid).
+  7. With --rootfs <kde-rootfs.img>: compute SHA-256, stage under
+      /data/local/tmp, install it to the persistent rootfs path and verify the
+      remote digest.
+  8. With --package <release.tar>: push, verify SHA-256, check that the device
+      has an executable Python runtime and the complete local backend, then
+      run --provision-carrier and fail-closed four-gate --stage-only checks.
+      Missing device runtimes fail with an actionable error, never silently.
 
 Usage:
     python3 devices/vivo-pad6-pro-sm8850/deploy-from-pc.py --dry-run
     python3 devices/vivo-pad6-pro-sm8850/deploy-from-pc.py --package /path/to/release.tar
+    python3 devices/vivo-pad6-pro-sm8850/deploy-from-pc.py --rootfs /path/to/kde-rootfs.img
 """
 from __future__ import annotations
 
@@ -49,6 +57,8 @@ KGSL_PATH = DEVICE_DIR / "kgsl_dtb.py"
 LEDGER_PATH = DEVICE_DIR / "ledger_parser.py"
 BLOB_EXTRACTOR = REPO_ROOT / "tools" / "blob_extractor" / "extract_device_blobs.sh"
 BOOT_SCRIPT = DEVICE_DIR / "boot-linux.sh"
+RUNTIME_DIR = DEVICE_DIR / "runtime"
+RUNTIME_ENTRY = RUNTIME_DIR / "vivo-nopc-boot"
 
 # On-device deployment layout (separate from the profile receipt state root).
 DEVICE_ROOT = "/data/adb/vivo-native"
@@ -64,6 +74,7 @@ PREPARE_REPORT = RELEASES_DIR + "/prepare-report.json"
 DEVICE_PROFILE_REMOTE = CONTROLLER_DIR + "/devices/" + DEVICE_ID + "/device.yaml"
 BOOT_SCRIPT_PATHS = ("/sdcard/boot-linux.sh", DEVICE_ROOT + "/boot-linux.sh")
 DEFAULT_KERNEL_PREFIX = "6.12.58"
+ROOTFS_TARGET = "/data/gsi/baremetal-linux/kde-rootfs.img"
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -169,6 +180,31 @@ def controller_source_files() -> list[tuple[Path, str]]:
     return result
 
 
+def runtime_source_files() -> list[tuple[Path, str]]:
+    """Return (local_path, runtime-relative POSIX path) files to deploy.
+
+    The executable entry point ``vivo-nopc-boot`` is installed separately at
+    ``/data/adb/vivo-native/bin/vivo-nopc-boot``; every other file under
+    ``runtime/`` is installed below ``/data/adb/vivo-native/controller/``.
+    """
+    if not RUNTIME_DIR.is_dir():
+        raise FileNotFoundError(f"missing local runtime directory: {RUNTIME_DIR}")
+    files = []
+    for path in sorted(RUNTIME_DIR.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        rel_path = path.relative_to(RUNTIME_DIR)
+        if any(part in ("__pycache__", ".git") for part in rel_path.parts):
+            continue
+        if path.suffix.lower() in (".pyc", ".pyo"):
+            continue
+        rel = rel_path.as_posix()
+        if rel == "vivo-nopc-boot":
+            continue
+        files.append((path, rel))
+    return files
+
+
 def device_constants(profile):
     if profile is None:
         profile_state_root = "/data/adb/baremetal-linux"
@@ -188,9 +224,13 @@ def device_constants(profile):
         "profile_state_root": profile_state_root,
         "device_root": DEVICE_ROOT,
         "controller_dir": CONTROLLER_DIR,
+        "runtime_dir": RUNTIME_DIR,
+        "runtime_entry_local": RUNTIME_ENTRY,
+        "runtime_entry_remote": LOCAL_RUNTIME,
         "bin_dir": BIN_DIR,
         "bml_boot": BML_BOOT,
         "local_runtime": LOCAL_RUNTIME,
+        "rootfs_target": ROOTFS_TARGET,
         "device_python_candidates": list(DEVICE_PYTHON_CANDIDATES),
         "device_profile": DEVICE_PROFILE_REMOTE,
         "boot_scripts": list(BOOT_SCRIPT_PATHS),
@@ -331,7 +371,7 @@ def build_bml_boot_script(constants=None) -> str:
 
 
 def build_deploy_plan(profile, package: Path | None, skip_blobs: bool,
-                      dry_run: bool) -> dict:
+                      dry_run: bool, rootfs: Path | None = None) -> dict:
     constants = device_constants(profile)
     controller_entries = controller_source_files()
     missing_local = [str(path) for path, _rel in controller_entries
@@ -339,14 +379,25 @@ def build_deploy_plan(profile, package: Path | None, skip_blobs: bool,
     if missing_local:
         raise FileNotFoundError(
             "missing local controller files: " + ", ".join(missing_local))
+    runtime_entries = runtime_source_files()
+    missing_runtime = [str(path) for path, _rel in runtime_entries
+                       if not path.is_file()]
+    if not RUNTIME_ENTRY.is_file():
+        missing_runtime.append(str(RUNTIME_ENTRY))
+    if missing_runtime:
+        raise FileNotFoundError(
+            "missing local runtime files: " + ", ".join(missing_runtime))
     steps = [
         "verify_adb_and_device_invariants",
         ("extract_readonly_device_blobs" if not skip_blobs
          else "skip_blob_extraction"),
         "deploy_controller_tree",
+        "deploy_local_nopc_runtime",
         "generate_and_install_bml_boot",
         "install_and_syntax_check_boot_linux_sh",
     ]
+    if rootfs is not None:
+        steps.append("install_kde_rootfs_image")
     if package is not None:
         steps.extend([
             "push_and_verify_release_package",
@@ -374,11 +425,28 @@ def build_deploy_plan(profile, package: Path | None, skip_blobs: bool,
             {"local": rel, "remote": constants["controller_dir"] + "/" + rel}
             for _path, rel in controller_entries
         ],
+        "runtime_dir": constants["runtime_dir"].relative_to(REPO_ROOT).as_posix(),
+        "runtime_files": [
+            {"local": path.relative_to(REPO_ROOT).as_posix(),
+             "remote": constants["controller_dir"] + "/" + rel}
+            for path, rel in runtime_entries
+        ] + [{
+            "local": RUNTIME_ENTRY.relative_to(REPO_ROOT).as_posix(),
+            "remote": constants["local_runtime"],
+            "mode": "0755",
+        }],
         "bml_boot": constants["bml_boot"],
         "bml_boot_script": build_bml_boot_script(constants),
         "device_python_candidates": constants["device_python_candidates"],
         "local_runtime": constants["local_runtime"],
         "device_profile_path": constants["device_profile"],
+        "rootfs": str(rootfs) if rootfs else None,
+        "rootfs_sha256": (sha256_file(rootfs)
+                          if rootfs and rootfs.is_file() else None),
+        "rootfs_bytes": (rootfs.stat().st_size
+                         if rootfs and rootfs.is_file() else None),
+        "rootfs_target": constants["rootfs_target"] if rootfs else None,
+        "rootfs_remote": constants["rootfs_target"] if rootfs else None,
         "package": str(package) if package else None,
         "package_sha256": (sha256_file(package)
                            if package and package.is_file() else None),
@@ -480,6 +548,111 @@ def deploy_controller(constants, serial: str | None) -> tuple[bool, str]:
         return True, f"{len(entries)} files"
     finally:
         cleanup_stage_dir(stage_dir, serial)
+
+
+def deploy_local_runtime(constants, serial: str | None) -> tuple[bool, str]:
+    """Stage and install the complete local No-PC runtime tree.
+
+    All files are staged under ``/data/local/tmp/bml-stage-*`` first; the
+    user's existing ``su -W -c`` root shell then installs the backend tree to
+    ``/data/adb/vivo-native/controller/`` and the executable entry point to
+    ``/data/adb/vivo-native/bin/vivo-nopc-boot`` (chmod 0755, syntax checked).
+    """
+    if not RUNTIME_ENTRY.is_file():
+        return False, f"missing runtime entry point: {RUNTIME_ENTRY}"
+    entries = runtime_source_files()
+    if not entries:
+        return False, f"runtime tree is empty: {RUNTIME_DIR}"
+    stage_dir, message = make_stage_dir(serial)
+    if stage_dir is None:
+        return False, message
+    try:
+        stage_dirs = {stage_dir}
+        target_dirs = {constants["controller_dir"], constants["bin_dir"]}
+        staged = []
+        for path, rel in entries:
+            stage_path = stage_dir + "/runtime/" + rel
+            target = constants["controller_dir"] + "/" + rel
+            stage_dirs.add(stage_path.rsplit("/", 1)[0])
+            target_dirs.add(target.rsplit("/", 1)[0])
+            staged.append((path, rel, stage_path, target))
+        stage_entry = stage_dir + "/bin/vivo-nopc-boot"
+        stage_dirs.add(stage_dir + "/bin")
+        rc, _, err = adb_shell(
+            "mkdir -p " + " ".join(sorted(stage_dirs)),
+            serial=serial, timeout=60, root=False)
+        if rc != 0:
+            return False, f"mkdir runtime staging tree: {err.strip()[:160]}"
+        for path, rel, stage_path, _target in staged:
+            rc, _, err = run_adb(
+                ["push", str(path), stage_path], serial=serial, timeout=120)
+            if rc != 0:
+                return False, f"push runtime {rel}: {err.strip()[:160]}"
+        rc, _, err = run_adb(
+            ["push", str(RUNTIME_ENTRY), stage_entry],
+            serial=serial, timeout=60)
+        if rc != 0:
+            return False, f"push runtime vivo-nopc-boot: {err.strip()[:160]}"
+        copy_chain = " && ".join(
+            f"cp {stage_path} {target}"
+            for _path, _rel, stage_path, target in staged)
+        targets = " ".join(target for _p, _r, _s, target in staged)
+        entry_target = constants["local_runtime"]
+        cmd = (
+            f"mkdir -p {' '.join(sorted(target_dirs))} && "
+            f"{copy_chain} && "
+            f"cp {stage_entry} {entry_target} && "
+            f"chmod 0644 {targets} && "
+            f"chmod 0755 {entry_target} && "
+            f"/system/bin/sh -n {entry_target}"
+        )
+        rc, _, err = adb_root(cmd, serial=serial, timeout=180)
+        if rc != 0:
+            return False, f"install runtime tree: {err.strip()[:160]}"
+        return True, (f"{len(entries)} runtime files + "
+                      f"{entry_target} (chmod 0755)")
+    finally:
+        cleanup_stage_dir(stage_dir, serial)
+
+
+def install_rootfs_image(constants, rootfs: Path, expected_sha: str,
+                         serial: str | None) -> tuple[bool, str]:
+    """Push a local KDE ext4 image via staging and install it persistently."""
+    if not rootfs.is_file():
+        return False, f"rootfs image not found: {rootfs}"
+    target = constants["rootfs_target"]
+    stage_dir, message = make_stage_dir(serial)
+    if stage_dir is None:
+        return False, message
+    rc = 1
+    out = ""
+    err = ""
+    try:
+        staged = stage_dir + "/kde-rootfs.img"
+        timeout = max(600, min(3600, 300 + rootfs.stat().st_size // (1024 * 1024)))
+        rc_push, _, err_push = run_adb(
+            ["push", str(rootfs), staged], serial=serial, timeout=timeout)
+        if rc_push != 0:
+            return False, f"push rootfs image: {err_push.strip()[:160]}"
+        target_dir = target.rsplit("/", 1)[0]
+        cmd = (
+            f"mkdir -p {target_dir} && "
+            f"mv -f {staged} {target} && "
+            f"chmod 0644 {target} && "
+            f"sha256sum {target}"
+        )
+        rc, out, err = adb_root(cmd, serial=serial, timeout=600)
+    finally:
+        cleanup_stage_dir(stage_dir, serial)
+    if rc != 0:
+        return False, ("install rootfs image: "
+                       + ((out or err).strip()[:200] or f"rc={rc}"))
+    match = re.search(r"(?i)\b([0-9a-f]{64})\b", out or "")
+    remote_sha = match.group(1).lower() if match else None
+    if remote_sha != expected_sha.lower():
+        return False, ("rootfs SHA-256 mismatch: "
+                       f"local={expected_sha} remote={remote_sha}")
+    return True, f"{target} SHA-256 verified ({remote_sha[:16]}...)"
 
 
 def install_bml_boot(constants, serial: str | None) -> tuple[bool, str]:
@@ -601,8 +774,8 @@ def runtime_error_message(status: dict) -> str:
         lines.append(
             f"  MISSING complete local backend: {path} is not executable.")
         lines.append(
-            f"  ACTION: install your device-built vivo-nopc-boot runtime "
-            f"executable at {path} (chmod 0755) and rerun.")
+            f"  ACTION: reinstall the complete runtime tree so the deployer "
+            f"installs vivo-nopc-boot at {path} (chmod 0755) and rerun.")
     return "\n".join(lines)
 
 
@@ -612,10 +785,14 @@ def execute_deploy(args: argparse.Namespace) -> int:
     if package is not None and not package.is_file():
         print(f"ERROR: package not found: {package}", file=sys.stderr)
         return 2
+    rootfs = Path(args.rootfs).resolve() if getattr(args, "rootfs", None) else None
+    if rootfs is not None and not rootfs.is_file():
+        print(f"ERROR: rootfs image not found: {rootfs}", file=sys.stderr)
+        return 2
     try:
         constants = device_constants(profile)
         plan = build_deploy_plan(
-            profile, package, args.skip_blobs, args.dry_run)
+            profile, package, args.skip_blobs, args.dry_run, rootfs=rootfs)
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"ERROR: cannot build deploy plan: {exc}", file=sys.stderr)
         return 2
@@ -626,7 +803,7 @@ def execute_deploy(args: argparse.Namespace) -> int:
         print("ERROR: device profile could not be loaded", file=sys.stderr)
         return 2
 
-    print("[1/7] Checking ADB, device model, kernel, root and Stock invariants...")
+    print("[1/9] Checking ADB, device model, kernel, root and Stock invariants...")
     adb_ok, adb_info = check_adb_available(serial=args.serial)
     if not adb_ok:
         print(f"ERROR: ADB preflight failed: {adb_info}", file=sys.stderr)
@@ -650,16 +827,16 @@ def execute_deploy(args: argparse.Namespace) -> int:
     print("      PASS:", invariants["facts"])
 
     if not args.skip_blobs:
-        print("[2/7] Extracting read-only hardware topology and firmware manifest...")
+        print("[2/9] Extracting read-only hardware topology and firmware manifest...")
         ok, message = extract_device_blobs(constants, args.serial)
         if not ok:
             print(f"ERROR: {message}", file=sys.stderr)
             return 1
         print("      DONE:", message)
     else:
-        print("[2/7] Skipping blob extraction.")
+        print("[2/9] Skipping blob extraction.")
 
-    print("[3/7] Deploying complete controller tree to "
+    print("[3/9] Deploying complete controller tree to "
           f"{constants['controller_dir']}/ ...")
     ok, message = deploy_controller(constants, args.serial)
     if not ok:
@@ -668,24 +845,46 @@ def execute_deploy(args: argparse.Namespace) -> int:
         return 1
     print(f"      DONE: controller files installed ({message}).")
 
-    print("[4/7] Generating and installing bml-boot wrapper...")
+    print("[4/9] Deploying complete local No-PC runtime to "
+          f"{constants['controller_dir']}/ and {LOCAL_RUNTIME} ...")
+    ok, message = deploy_local_runtime(constants, args.serial)
+    if not ok:
+        print(f"ERROR: local runtime deployment failed: {message}",
+              file=sys.stderr)
+        return 1
+    print(f"      DONE: {message} installed (staged + chmod 0755 + sh -n).")
+
+    print("[5/9] Generating and installing bml-boot wrapper...")
     ok, message = install_bml_boot(constants, args.serial)
     if not ok:
         print(f"ERROR: {message}", file=sys.stderr)
         return 1
     print(f"      DONE: {message} installed and syntax-checked.")
 
-    print("[5/7] Installing and syntax-checking boot-linux.sh ...")
+    print("[6/9] Installing and syntax-checking boot-linux.sh ...")
     ok, message = install_boot_script(constants, args.serial)
     if not ok:
         print(f"ERROR: {message}", file=sys.stderr)
         return 1
     print(f"      DONE: {message} installed (wakelock + setsid).")
 
+    if rootfs is not None:
+        print(f"[7/9] Pushing rootfs image {rootfs.name} "
+              f"({rootfs.stat().st_size:,} B) and verifying SHA-256...")
+        ok, message = install_rootfs_image(
+            constants, rootfs, plan["rootfs_sha256"], args.serial)
+        if not ok:
+            print(f"ERROR: rootfs deployment failed: {message}",
+                  file=sys.stderr)
+            return 1
+        print(f"      DONE: rootfs image SHA-256 verified: {message}")
+    else:
+        print("[7/9] No --rootfs supplied; skipping KDE rootfs image install.")
+
     if package is None:
-        print("[6/7] No --package supplied; skipping package push, carrier "
+        print("[8/9] No --package supplied; skipping package push, carrier "
               "provisioning and four-gate stage-only check.")
-        print("[7/7] Re-run with --package <release.tar> once your device "
+        print("[9/9] Re-run with --package <release.tar> once your device "
               "runtime is ready to provision and validate.")
         print("\nStaging complete. Unplug USB and run /sdcard/boot-linux.sh "
               "with your existing root environment (for example MT Manager) "
@@ -694,7 +893,7 @@ def execute_deploy(args: argparse.Namespace) -> int:
 
     expected_sha = plan["package_sha256"]
     remote_pkg = plan["package_remote"]
-    print(f"[6/7] Pushing {package.name} ({package.stat().st_size:,} B) "
+    print(f"[8/9] Pushing {package.name} ({package.stat().st_size:,} B) "
           "and verifying SHA-256...")
     stage_dir, message = make_stage_dir(args.serial)
     if stage_dir is None:
@@ -735,12 +934,11 @@ def execute_deploy(args: argparse.Namespace) -> int:
     print(f"      runtime ready: python={runtime['python']} "
           f"local_backend={LOCAL_RUNTIME}")
 
-    print("[7/7] Provisioning carrier and running fail-closed --stage-only "
+    print("[9/9] Provisioning carrier and running fail-closed --stage-only "
           "four-gate checks...")
     provision_cmd = (
-        f"{constants['bml_boot']} --provision-carrier "
-        f"--profile {constants['device_profile']} "
-        f"--package {remote_pkg}"
+        f"{constants['bml_boot']} --provision-carrier {remote_pkg} "
+        f"--profile {constants['device_profile']}"
     )
     rc, out, err = adb_shell(provision_cmd, serial=args.serial, timeout=600)
     if rc != 0:
@@ -792,6 +990,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     "(PA2671 / DPD2540 / SM8850).")
     parser.add_argument("--package", default=None,
                         help="path to local release TAR to verify/stage")
+    parser.add_argument("--rootfs", default=None,
+                        help="optional local KDE ext4 rootfs image to install")
     parser.add_argument("--serial", default=None,
                         help="optional ADB device serial")
     parser.add_argument("--skip-blobs", action="store_true",

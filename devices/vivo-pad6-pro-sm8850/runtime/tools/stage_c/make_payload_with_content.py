@@ -1,0 +1,245 @@
+"""Splice freshly generated aux content into the staged payload image.
+
+The aux content (context + descriptor chain + whitelist) embeds the PAs of ONE allocation, so it must be
+generated after the custody window reports its real PAs and then written into the aux span. This script
+takes the base payload image and the content produced by build_aux_content.py and produces a new image
+where aux pages 2..83 are replaced. Everything else must stay byte-identical, with ONE deliberate
+exception for the entry fault slots:
+
+  native_entry_review.S compares ENT_FAULT / ENT_HIGH_FAULT against the two .quad slots at
+  native_entry_fault_pointer (+0x7f0 / +0x7f8 inside the entry page). The reviewed entry binary ships
+  those slots as zero ("patched and sealed by the host-only fixture producer"), so the producer - this
+  script - must patch them with THIS allocation's borrowed-fault page address. Without the patch the
+  entry fixture rejects on its very first fault-pointer comparison.
+
+Pass --aux <base PA> to enable the per-allocation patch. Without --aux the script keeps its historical
+legacy behaviour (content splice only), and says so in the report.
+"""
+import argparse
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from initrd_format import decode_initrd_blob
+
+PAGE = 4096
+ROLES = [('kernel', 10272), ('initrd', 2131), ('dtb', 227)]
+AUX_FIRST, AUX_COUNT = 2, 82          # aux pages 2..83 (context, descriptors, whitelist)
+ENTRY_PAGE_SHA = '31f0afae4a8ce849f69926244a04b7dddf0f8cf2ca645d321c78bfe1ac07aa1c'
+CONTROL_PAGE_SHA = '012e550549cf311779c0827ffc5c41af686e79b8ca30144f8a3a18eea1dc54ea'
+FAULT_SLOT = 0x7f0                     # native_entry_fault_pointer
+FAULT_SLOT_HIGH = 0x7f8                # high fault-buffer alias
+ENT_FAULT_OFF = (3 - AUX_FIRST) * PAGE + 112   # envelope page, ENT_FAULT field
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--payload', required=True)
+    ap.add_argument('--content', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--aux', default=None,
+                    help='aux span base PA (hex). Enables the per-allocation entry-page fault patch')
+    ap.add_argument('--control', default=None,
+                    help='optional 4096-byte DIAGNOSTIC control page that replaces aux page 1')
+    ap.add_argument('--fault', default=None,
+                    help='diagnostic fault page PA for the entry slots (hex); defaults to aux page 8')
+    ap.add_argument('--dtb', default=None,
+                    help='optional replacement staged DTB (fits the 227-page span at 0xe5473000)')
+    ap.add_argument('--initrd', default=None,
+                    help='optional replacement staged initrd cpio (fits the 2131-page span at 0xe4c20000)')
+    ap.add_argument('--kernel-prefix', default=None,
+                    help='optional diagnostic stub placed at the kernel base 0xe2400000 (first page)')
+    a = ap.parse_args()
+
+    payload = Path(a.payload).read_bytes()
+    content = Path(a.content).read_bytes()
+    checks = []
+
+    def check(name, cond, detail=''):
+        checks.append({'check': name, 'pass': bool(cond), 'detail': str(detail)})
+
+    aux_off = sum(n for _r, n in ROLES) * PAGE
+    check('payload_size', len(payload) == 13226 * PAGE, len(payload))
+    check('content_size', len(content) == AUX_COUNT * PAGE, len(content))
+    check('aux_offset', aux_off == 12630 * PAGE, aux_off)
+
+    start = aux_off + AUX_FIRST * PAGE
+    end = start + len(content)
+    new = bytearray(payload)
+    before_seg = bytes(payload[start:end])
+    new[start:end] = content
+
+    # ---- optional DIAGNOSTIC control page (aux page 1); entry page and the rest are untouched ----
+    control_patched = False
+    if a.control:
+        cpage = Path(a.control).read_bytes()
+        ctl_off = aux_off + PAGE
+        check('control_page_size', len(cpage) == PAGE, len(cpage))
+        check('control_page_starts_bti_c',
+              int.from_bytes(cpage[:4], 'little') == 0xd503245f, cpage[:4].hex())
+        check('control_page_before_is_reviewed',
+              sha(payload[ctl_off:ctl_off + PAGE]) == CONTROL_PAGE_SHA,
+              sha(payload[ctl_off:ctl_off + PAGE]))
+        new[ctl_off:ctl_off + PAGE] = cpage
+        control_patched = True
+
+    # ---- optional, per-allocation entry-page fault-pointer patch ----
+    patched = False
+    fault_pa = None
+    if a.aux:
+        aux_pa = int(a.aux, 16)
+        fault_pa = int(a.fault, 16) if a.fault else aux_pa + 8 * PAGE
+        entry_before = bytes(payload[aux_off:aux_off + PAGE])
+        check('entry_page_matches_reviewed_binary', sha(entry_before) == ENTRY_PAGE_SHA,
+              sha(entry_before))
+        check('control_page_matches_reviewed_binary',
+              sha(payload[aux_off + PAGE:aux_off + 2 * PAGE]) == CONTROL_PAGE_SHA)
+        check('fault_slots_start_zero',
+              payload[aux_off + FAULT_SLOT:aux_off + FAULT_SLOT_HIGH + 8] == b'\x00' * 16,
+              'both .quad slots must be zero before the producer patches them')
+        check('envelope_ent_fault_matches_patch',
+              int.from_bytes(content[ENT_FAULT_OFF:ENT_FAULT_OFF + 8], 'little') == fault_pa,
+              'content ENT_FAULT=0x%x patch=0x%x' %
+              (int.from_bytes(content[ENT_FAULT_OFF:ENT_FAULT_OFF + 8], 'little'), fault_pa))
+        new[aux_off + FAULT_SLOT:aux_off + FAULT_SLOT + 8] = fault_pa.to_bytes(8, 'little')
+        new[aux_off + FAULT_SLOT_HIGH:aux_off + FAULT_SLOT_HIGH + 8] = fault_pa.to_bytes(8, 'little')
+        entry_after = bytes(new[aux_off:aux_off + PAGE])
+        diff_off = [i for i in range(PAGE) if entry_before[i] != entry_after[i]]
+        slot_range = set(range(FAULT_SLOT, FAULT_SLOT + 8)) | \
+            set(range(FAULT_SLOT_HIGH, FAULT_SLOT_HIGH + 8))
+        check('entry_page_patch_confined_to_the_two_slots',
+              all(i in slot_range for i in diff_off),
+              ['0x%x' % i for i in diff_off if i not in slot_range][:8])
+        check('entry_page_slots_hold_fault_pa',
+              int.from_bytes(entry_after[FAULT_SLOT:FAULT_SLOT + 8], 'little') == fault_pa and
+              int.from_bytes(entry_after[FAULT_SLOT_HIGH:FAULT_SLOT_HIGH + 8], 'little') == fault_pa)
+        patched = True
+
+    # ---- optional staged-DTB replacement (diagnostic pstore console zone) ----
+    DTB_OFF = 0xe5473000 - 0xe2400000
+    DTB_SPAN = 227 * PAGE
+    dtb_patched = False
+    if a.dtb:
+        db = Path(a.dtb).read_bytes()
+        check('dtb_size_fits_span', len(db) <= DTB_SPAN, len(db))
+        check('dtb_magic', db[:4] == b'\xd0\x0d\xfe\xed', db[:4].hex())
+        check('original_dtb_there', payload[DTB_OFF:DTB_OFF + 4] == b'\xd0\x0d\xfe\xed',
+              payload[DTB_OFF:DTB_OFF + 4].hex())
+        new[DTB_OFF:DTB_OFF + DTB_SPAN] = db + b'\x00' * (DTB_SPAN - len(db))
+        dtb_patched = True
+
+    # ---- optional staged-initrd replacement (diagnostic RTC marker) ----
+    INITRD_OFF = 0xe4c20000 - 0xe2400000
+    INITRD_SPAN = 0xe5473000 - 0xe4c20000
+    initrd_patched = False
+    initrd_format = None
+    if a.initrd:
+        ib = Path(a.initrd).read_bytes()
+        check('initrd_size_fits_span', len(ib) <= INITRD_SPAN, len(ib))
+        check('initrd_magic', ib[:6] == b'070701' or ib[:2] == b'\x1f\x8b', ib[:6].hex())
+        try:
+            _, initrd_format = decode_initrd_blob(ib)
+            initrd_valid = True
+        except ValueError as error:
+            initrd_format = {'error': str(error)}
+            initrd_valid = False
+        check('initrd_format_integrity', initrd_valid, initrd_format)
+        check('original_initrd_there', payload[INITRD_OFF:INITRD_OFF + 6] == b'070701',
+              payload[INITRD_OFF:INITRD_OFF + 6].hex())
+        if initrd_valid and len(ib) <= INITRD_SPAN:
+            new[INITRD_OFF:INITRD_OFF + INITRD_SPAN] = ib + b'\x00' * (INITRD_SPAN - len(ib))
+            initrd_patched = True
+
+    # ---- optional diagnostic stub at the kernel base (first page only) ----
+    kernel_patched = False
+    if a.kernel_prefix:
+        kb = Path(a.kernel_prefix).read_bytes()
+        check('kernel_prefix_fits_first_page', len(kb) <= PAGE, len(kb))
+        check('kernel_prefix_nonempty', len(kb) > 0, len(kb))
+        new[0:len(kb)] = kb
+        kernel_patched = True
+
+    # only the splice window (plus the two patched slots) may differ
+    diffs = [i for i in range(0, len(payload), PAGE)
+             if payload[i:i + PAGE] != bytes(new[i:i + PAGE])]
+    # pages that are legitimately all-zero in the content (envelope, zero, empty_root, scratch, stack,
+    # fault) were already zero in the image, so fewer than 82 pages may differ. What matters is that no
+    # page OUTSIDE the window changed, and that the spliced bytes equal the content exactly.
+    window_first = aux_off + AUX_FIRST * PAGE
+    window_last = aux_off + (AUX_FIRST + AUX_COUNT - 1) * PAGE
+    check('changed_pages_within_window',
+          len(diffs) <= AUX_COUNT + (1 if patched else 0) + (1 if control_patched else 0) +
+          (DTB_SPAN // PAGE if dtb_patched else 0) + (INITRD_SPAN // PAGE if initrd_patched else 0) +
+          (1 if kernel_patched else 0),
+          len(diffs))
+    check('spliced_bytes_equal_content', bytes(new[start:end]) == content)
+    zero_content_pages = sum(1 for i in range(AUX_COUNT)
+                             if not any(content[i * PAGE:(i + 1) * PAGE]))
+    check('unchanged_pages_are_the_zero_content_pages',
+          AUX_COUNT - len([d for d in diffs if window_first <= d <= window_last]) == zero_content_pages,
+          'unchanged_in_window=%d zero_content_pages=%d'
+          % (AUX_COUNT - len([d for d in diffs if window_first <= d <= window_last]),
+             zero_content_pages))
+    allowed = set(range(window_first, window_last + 1, PAGE))
+    if patched:
+        allowed.add(aux_off)
+    if control_patched:
+        allowed.add(aux_off + PAGE)
+    if dtb_patched:
+        allowed.update(range(DTB_OFF, DTB_OFF + DTB_SPAN, PAGE))
+    if initrd_patched:
+        allowed.update(range(INITRD_OFF, INITRD_OFF + INITRD_SPAN, PAGE))
+    if kernel_patched:
+        allowed.add(0)
+    check('no_change_outside_the_allowed_pages', all(d in allowed for d in diffs),
+          ['0x%x' % d for d in diffs if d not in allowed][:4])
+    if not control_patched:
+        check('control_page_unchanged',
+              new[aux_off + PAGE:aux_off + 2 * PAGE] == payload[aux_off + PAGE:aux_off + 2 * PAGE])
+    check('content_actually_differs_from_zero', before_seg != content,
+          'previous aux 2..83 sha %s' % sha(before_seg)[:16])
+
+    Path(a.out).write_bytes(bytes(new))
+    out = {
+        'scope': 'splice generated aux content into the staged payload image',
+        'payload_in': a.payload, 'payload_out': a.out,
+        'payload_in_sha256': sha(payload), 'payload_out_sha256': sha(bytes(new)),
+        'content_sha256': sha(content), 'content_pages': AUX_COUNT,
+        'entry_page_patched': patched,
+        'entry_page_fault_pa': ('0x%x' % fault_pa) if patched else None,
+        'entry_page_sha256_after_patch': sha(bytes(new[aux_off:aux_off + PAGE])),
+        'control_page_patched': control_patched,
+        'control_page_sha256': sha(bytes(new[aux_off + PAGE:aux_off + 2 * PAGE])),
+        'dtb_patched': dtb_patched,
+        'dtb_sha256': sha(bytes(new[DTB_OFF:DTB_OFF + DTB_SPAN])) if dtb_patched else None,
+        'initrd_patched': initrd_patched,
+        'initrd_format': initrd_format,
+        'initrd_sha256': sha(bytes(new[INITRD_OFF:INITRD_OFF + INITRD_SPAN]))
+        if initrd_patched else None,
+        'kernel_patched': kernel_patched,
+        'kernel_prefix_sha256': sha(bytes(new[0:len(kb)])) if kernel_patched else None,
+        'changed_page_count': len(diffs),
+        'changed_window': '0x%x..0x%x' % (min(diffs), max(diffs) + PAGE),
+        'checks': checks, 'checked': len(checks),
+        'passed': sum(1 for c in checks if c['pass']),
+        'all_pass': all(c['pass'] for c in checks),
+    }
+    Path(a.out + '.json').write_text(json.dumps(out, ensure_ascii=False, indent=1) + '\n',
+                                     encoding='utf-8')
+    print('checks %d/%d pass' % (out['passed'], out['checked']))
+    print('in  ', out['payload_in_sha256'])
+    print('out ', out['payload_out_sha256'])
+    for c in checks:
+        if not c['pass']:
+            print('FAIL', c['check'], c['detail'])
+    return 0 if out['all_pass'] else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -36,6 +36,8 @@ PROFILE_REMOTE = (CONTROLLER_DIR
                   + "/devices/vivo-pad6-pro-sm8850/device.yaml")
 PACKAGE_DIR = DEVICE_ROOT + "/releases/current/package"
 PREPARE_REPORT = DEVICE_ROOT + "/releases/current/prepare-report.json"
+ROOTFS_TARGET = "/data/gsi/baremetal-linux/kde-rootfs.img"
+RUNTIME_DIR = ROOT / "devices" / "vivo-pad6-pro-sm8850" / "runtime"
 
 
 def load_deploy_module():
@@ -377,6 +379,7 @@ class DeployOneClickTest(unittest.TestCase):
         self.assertIn("verify_adb_and_device_invariants", plan["steps"])
         self.assertIn("extract_readonly_device_blobs", plan["steps"])
         self.assertIn("deploy_controller_tree", plan["steps"])
+        self.assertIn("deploy_local_nopc_runtime", plan["steps"])
         self.assertIn("generate_and_install_bml_boot", plan["steps"])
         self.assertIn("install_and_syntax_check_boot_linux_sh",
                       plan["steps"])
@@ -394,6 +397,19 @@ class DeployOneClickTest(unittest.TestCase):
         self.assertIn(DEV_PYTHON, plan["bml_boot_script"])
         self.assertIn(SYS_PYTHON, plan["bml_boot_script"])
         self.assertIn(LOCAL_RUNTIME, plan["bml_boot_script"])
+        self.assertEqual(plan["runtime_dir"],
+                         "devices/vivo-pad6-pro-sm8850/runtime")
+        runtime_remotes = {row["remote"] for row in plan["runtime_files"]}
+        self.assertIn(LOCAL_RUNTIME, runtime_remotes)
+        self.assertIn(CONTROLLER_DIR + "/main.py", runtime_remotes)
+        self.assertIn(CONTROLLER_DIR + "/backend.py", runtime_remotes)
+        self.assertIn(CONTROLLER_DIR + "/runtime_check.py", runtime_remotes)
+        self.assertIn(CONTROLLER_DIR + "/tools/kgsl/fdt_step2a.py",
+                      runtime_remotes)
+        self.assertIn(CONTROLLER_DIR + "/tools/stage_c/build_aux_content.py",
+                      runtime_remotes)
+        self.assertIsNone(plan["rootfs"])
+        self.assertIsNone(plan["rootfs_target"])
         self.assertIn("/sys/power/wake_lock",
                       (ROOT / "devices" / "vivo-pad6-pro-sm8850"
                        / "boot-linux.sh").read_text(encoding="utf-8"))
@@ -564,6 +580,20 @@ class DeployOneClickTest(unittest.TestCase):
             [])
         # Blank device had no python/runtime requirement without --package.
         self.assertNotIn(DEV_PYTHON, self.device.files)
+        # Complete local No-PC runtime is auto-deployed on a blank device.
+        self.assertTrue(self.device.is_executable(LOCAL_RUNTIME))
+        entry_bytes = (RUNTIME_DIR / "vivo-nopc-boot").read_bytes()
+        self.assertEqual(self.device.files[LOCAL_RUNTIME], entry_bytes)
+        self.assertTrue(entry_bytes.startswith(b"#!"))
+        self.assertNotIn(b"\r", entry_bytes)
+        self.assertTrue(entry_bytes.endswith(b"\n"))
+        self.assertNotIn(CONTROLLER_DIR + "/vivo-nopc-boot",
+                         self.device.files)
+        for local_path, rel in self.deploy.runtime_source_files():
+            remote = CONTROLLER_DIR + "/" + rel
+            self.assertIn(remote, self.device.files)
+            self.assertEqual(self.device.files[remote],
+                             local_path.read_bytes(), rel)
         self.assert_all_pushes_staged_and_cleaned()
         self.assertTrue(any(
             "mkdir -p " + CONTROLLER_DIR in cmd and "cp " in cmd
@@ -599,8 +629,7 @@ class DeployOneClickTest(unittest.TestCase):
             if row[0] == "python_runner" and "--stage-only" in row[1])
         self.assertLess(provision_index, stage_index)
         provision_cmd = self.device.invocations[provision_index][1]
-        self.assertIn("--provision-carrier", provision_cmd)
-        self.assertIn("--package " + remote_pkg, provision_cmd)
+        self.assertIn("--provision-carrier " + remote_pkg, provision_cmd)
         self.assertIn("--profile " + PROFILE_REMOTE, provision_cmd)
         self.assertTrue(self.device.files.get(
             "/data/gsi/baremetal-linux/nopc-live.img"))
@@ -671,21 +700,120 @@ class DeployOneClickTest(unittest.TestCase):
         self.assertNotIn("provision",
                          [row[0] for row in self.device.invocations])
 
-    def test_package_flow_missing_local_runtime_is_actionable(self):
+    def test_runtime_backend_error_message_is_actionable(self):
+        message = self.deploy.runtime_error_message({
+            "python": "/usr/bin/python3",
+            "local_runtime": False,
+            "local_runtime_path": LOCAL_RUNTIME,
+        })
+        self.assertIn("MISSING complete local backend", message)
+        self.assertIn(LOCAL_RUNTIME, message)
+        self.assertIn("chmod 0755", message)
+        self.assertIn("ACTION:", message)
+        self.assertNotIn("MISSING Python runtime", message)
+
+    def test_package_flow_auto_installs_runtime_on_blank_device(self):
+        # Only a Python runtime is preinstalled; the deployer must install the
+        # complete No-PC runtime and vivo-nopc-boot itself.
         self.device.install_tool(DEV_PYTHON)
         with tempfile.TemporaryDirectory() as temp_dir:
             package = self.make_package(temp_dir)
             rc, _out, err = self.run_deploy(
                 ["--skip-blobs", "--package", str(package)])
-        self.assertNotEqual(rc, 0)
-        self.assertIn("MISSING complete local backend", err)
-        self.assertIn(LOCAL_RUNTIME, err)
-        self.assertIn("ACTION:", err)
-        self.assertIn("chmod 0755", err)
-        self.assertNotIn("provision",
-                         [row[0] for row in self.device.invocations])
-        self.assertNotIn("python_runner",
-                         [row[0] for row in self.device.invocations])
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(self.device.is_executable(LOCAL_RUNTIME))
+        self.assertEqual(
+            self.device.files[LOCAL_RUNTIME],
+            (RUNTIME_DIR / "vivo-nopc-boot").read_bytes())
+        self.assertEqual(
+            self.device.files[CONTROLLER_DIR + "/main.py"],
+            (RUNTIME_DIR / "main.py").read_bytes())
+        self.assertEqual(
+            self.device.files[CONTROLLER_DIR + "/tools/kgsl/"
+                             "gen_kgsl_dynamic_dtb.py"],
+            (RUNTIME_DIR / "tools" / "kgsl" /
+             "gen_kgsl_dynamic_dtb.py").read_bytes())
+        self.assertIn("python_runner",
+                      [row[0] for row in self.device.invocations])
+        self.assert_all_pushes_staged_and_cleaned()
+
+    # -- optional --rootfs image ---------------------------------------
+    def test_rootfs_dry_run_reports_plan_with_zero_device_operations(self):
+        calls = []
+
+        def forbidden(*args, **kwargs):
+            calls.append((args, kwargs))
+            raise AssertionError("dry-run must not touch adb")
+
+        self.deploy.run_adb = forbidden
+        self.deploy.adb_shell = forbidden
+        with tempfile.TemporaryDirectory() as temp_dir:
+            image = Path(temp_dir) / "kde-rootfs.img"
+            image.write_bytes(b"BML-KDE-EXT4-FIXTURE" + b"\x00" * 8192)
+            expected_sha = hashlib.sha256(image.read_bytes()).hexdigest()
+            expected_size = image.stat().st_size
+            rc, out, err = self.run_deploy(
+                ["--dry-run", "--skip-blobs", "--rootfs", str(image)])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(calls, [])
+        plan = json.loads(out)
+        self.assertEqual(plan["device_actions"], 0)
+        self.assertEqual(plan["rootfs"], str(image.resolve()))
+        self.assertEqual(plan["rootfs_sha256"], expected_sha)
+        self.assertEqual(plan["rootfs_bytes"], expected_size)
+        self.assertEqual(plan["rootfs_target"], ROOTFS_TARGET)
+        self.assertIn("install_kde_rootfs_image", plan["steps"])
+        self.assertIsNone(plan["package"])
+
+    def test_rootfs_image_is_staged_installed_and_sha_verified(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            image = Path(temp_dir) / "kde-rootfs.img"
+            image.write_bytes(b"BML-KDE-EXT4-FIXTURE" + b"\x55" * 4096)
+            image_bytes = image.read_bytes()
+            expected_sha = hashlib.sha256(image.read_bytes()).hexdigest()
+            rc, out, err = self.run_deploy(
+                ["--skip-blobs", "--rootfs", str(image)])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("rootfs image SHA-256 verified", out)
+        self.assertEqual(self.device.files[ROOTFS_TARGET], image_bytes)
+        self.assertFalse(any(
+            remote.startswith("/data/adb/")
+            for remote in (args[2] for args, _s, _t in self.device.adb_calls
+                           if args and args[0] == "push")))
+        self.assertTrue(any(
+            "sha256sum " + ROOTFS_TARGET in cmd
+            and "chmod 0644 " + ROOTFS_TARGET in cmd
+            and "mv -f /data/local/tmp/bml-stage-" in cmd
+            for cmd in self.device.root_calls))
+        self.assertTrue(any(
+            args and args[0] == "push" and args[2].startswith(
+                "/data/local/tmp/bml-stage-")
+            for args, _s, _t in self.device.adb_calls))
+        self.assert_all_pushes_staged_and_cleaned()
+
+    def test_rootfs_and_package_flow_together(self):
+        self.device.install_tool(DEV_PYTHON)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            image = Path(temp_dir) / "kde-rootfs.img"
+            image.write_bytes(b"BML-KDE-ROOTFS-IMAGE" + b"\x11" * 2048)
+            image_bytes = image.read_bytes()
+            package = self.make_package(temp_dir)
+            rc, out, err = self.run_deploy(
+                ["--skip-blobs", "--rootfs", str(image),
+                 "--package", str(package)])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.device.files[ROOTFS_TARGET], image_bytes)
+        self.assertTrue(self.device.is_executable(LOCAL_RUNTIME))
+        self.assertIn("package SHA-256 verified", out)
+        self.assertEqual(
+            [row[0] for row in self.device.invocations].count("provision"), 1)
+        self.assert_all_pushes_staged_and_cleaned()
+
+    def test_rootfs_missing_local_file_returns_2(self):
+        rc, _out, err = self.run_deploy(
+            ["--dry-run", "--rootfs", "/definitely/missing/kde-rootfs.img"])
+        self.assertEqual(rc, 2)
+        self.assertIn("rootfs image not found", err)
 
     def test_package_flow_missing_python_runtime_is_actionable(self):
         self.device.install_tool(LOCAL_RUNTIME)

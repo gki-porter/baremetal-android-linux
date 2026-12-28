@@ -33,3 +33,8 @@ blobs/
 *.deb
 *.apk
 *.zip
+
+# Locally cross-compiled hardware bridges
+bridges/vts_thp_uinput
+bridges/nvt_diff_uinput
+bridges/libdrm_duallm_kde.so

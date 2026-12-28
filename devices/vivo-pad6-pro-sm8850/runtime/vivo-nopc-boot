@@ -1,0 +1,44 @@
+#!/system/bin/sh
+# Android-local No-PC controller entrypoint.
+set -eu
+
+SELF=$0
+case "$SELF" in
+    */*) SELF_DIR=${SELF%/*} ;;
+    *) SELF_DIR=. ;;
+esac
+SELF_DIR=$(CDPATH= cd -- "$SELF_DIR" 2>/dev/null && pwd)
+
+if [ "${SELF_DIR##*/}" = "bin" ]; then
+    ROOT=${VIVO_NOPC_ROOT:-$(dirname -- "$SELF_DIR")}
+else
+    ROOT=${VIVO_NOPC_ROOT:-$SELF_DIR}
+fi
+
+if [ -n "${VIVO_NOPC_PYTHON:-}" ]; then
+    PY=$VIVO_NOPC_PYTHON
+elif [ -x "$ROOT/bin/python" ]; then
+    PY=$ROOT/bin/python
+elif [ -x "$ROOT/bin/python3" ]; then
+    PY=$ROOT/bin/python3
+elif [ -x "$ROOT/runtime/usr/bin/python3.14" ]; then
+    PY=$ROOT/runtime/usr/bin/python3.14
+elif [ -x /usr/bin/python3 ]; then
+    PY=/usr/bin/python3
+else
+    echo "vivo-nopc-boot: runtime python is missing" >&2
+    exit 2
+fi
+
+if [ -n "${VIVO_NOPC_CONTROLLER:-}" ]; then
+    CONTROLLER=$VIVO_NOPC_CONTROLLER
+elif [ -f "$ROOT/controller/main.py" ]; then
+    CONTROLLER=$ROOT/controller/main.py
+elif [ -f "$SELF_DIR/main.py" ]; then
+    CONTROLLER=$SELF_DIR/main.py
+else
+    echo "vivo-nopc-boot: controller/main.py is missing" >&2
+    exit 2
+fi
+
+exec "$PY" -B "$CONTROLLER" "$@"

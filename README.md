@@ -15,6 +15,19 @@
 
 ---
 
+## Verified Reference Hardware & Exact Tested Version
+
+| Field | Exact Verified Specification |
+|---|---|
+| **Device** | **vivo Pad6 Pro** (`PA2671` / `DPD2540`, 16 GB RAM model) |
+| **SoC / GPU** | **Qualcomm Snapdragon 8 Elite Gen 5 (`SM8850`)** / **Adreno 840v2** |
+| **Android OS Build** | **Android 16** — `DPD2540_A_16.0.13.3.W10` (`BP2A.250605.031.A3`) |
+| **Stock Kernel** | `6.12.58-android16-6-g0a092cc0037a-abogki521987229-4k` (GKI, 4 KiB pages) |
+| **Bootloader State** | **Locked** (`flash.locked=1`, `Verified Boot: green`, `SELinux: Enforcing`) |
+| **Other Versions / Devices** | Different OTA on vivo Pad6 Pro → re-calibrate with `tools/ota_calibrate/`; other Qualcomm GKI 6.x devices (`SM8850`/`SM8750`/`SM8650`/`SM8550`) → port via `devices/_template-qcom-gki/` & [Porting Guide](docs/PORTING_GUIDE.md) |
+
+---
+
 ## Verified Hard Numbers (Reference Device: vivo Pad6 Pro / Snapdragon 8 Elite Gen 5 `SM8850`)
 
 | **3.8K @ 120 Hz** | **Vulkan 1.4** | **13.67 GiB** | **120 FPS** |
@@ -112,14 +125,16 @@ Flagship mobile SoCs (like **Snapdragon 8 Elite Gen 5 `SM8850` / Adreno 840**) s
 To keep expectations 100% transparent for open-source users and contributors:
 
 1. **Demonstrated on Reference Hardware**: The **L4 / L3 / L2** items in the table above have been demonstrated on a locked-bootloader **vivo Pad6 Pro (`PA2671` / `DPD2540` / `SM8850` / Linux `6.12.58` GKI)**. Items explicitly marked **L1** (specifically the latest `FIX738` unified-`CLOCK_MONOTONIC` power-key and manual safe-return teardown improvements) are offline unit-tested and pending live soak verification.
-2. **Included in This Repository**:
-   - Full device-agnostic Python/shell core (`core/`): declarative `device.yaml` schema validator, 4-gate preflight/storage/initrd/receipts orchestrator, unified-`CLOCK_MONOTONIC` power-key manager, touch inhibitor, active thermal guard & dynamic frequency daemon, zero-idle-CPU PipeWire mic bridge, verified safe-return teardown, read-only health check, and stylus resolution fix.
-   - Reference device profile (`devices/vivo-pad6-pro-sm8850/`) including `device.yaml`, KGSL/DTB helpers, `boot-linux.sh`, and one-click PC deployer (`deploy-from-pc.py`), plus starter template (`devices/_template-qcom-gki/`).
-   - Cross-device & OTA tools (`tools/blob_extractor/`, `tools/ota_calibrate/`, `tools/diagnostics/decode_pstore.py`) and full offline unit + release-hygiene CI test suite (`tests/`).
-3. **Required Device-Specific Assets (User-Supplied, Not Shipped in Git)**:
+2. **Included in This Repository (`v0.2.0-preview`)**:
+   - **Device-agnostic core (`core/`)**: declarative `device.yaml` validator, 4-gate preflight/storage/initrd/receipts orchestrator, unified-`CLOCK_MONOTONIC` power-key manager, touch inhibitor, active thermal guard & dynamic frequency daemon, zero-idle-CPU PipeWire mic bridge, verified safe-return teardown, read-only health check, and stylus resolution fix.
+   - **Open-source hardware bridge C sources (`bridges/`)**: `touch/vts_thp_uinput.c`, `touch/nvt_diff_uinput.c`, `display/libdrm_duallm_kde.c`, plus cross-compile `Makefile` (`CROSS_COMPILE=aarch64-linux-gnu-`).
+   - **Complete reference device profile & No-PC runtime (`devices/vivo-pad6-pro-sm8850/`)**: `device.yaml`, full sanitized No-PC Stage C / KGSL local runtime (`runtime/backend.py`, `runtime/main.py`, `runtime/vivo-nopc-boot`, `runtime/tools/kgsl/`, `runtime/tools/stage_c/`), `boot-linux.sh`, and PC deployer (`deploy-from-pc.py` with automatic runtime + `vivo-nopc-boot` staging and `--package` / `--rootfs` provisioning), plus starter template (`devices/_template-qcom-gki/`).
+   - **Reproducible local builders & cross-device tools (`tools/`)**: deterministic local release TAR assembler (`tools/release_builder/build_release_tar.py` with `--original-init`, `--require-original-init`, and `--verify-double-build`), zero-PII Alpine/Debian ARM64 KDE Plasma 6 rootfs builder (`tools/rootfs_builder/build_kde_rootfs.sh`), read-only stock blob extractor (`tools/blob_extractor/`), OTA calibrator (`tools/ota_calibrate/`), `pstore` decoder (`tools/diagnostics/decode_pstore.py`), and full offline unit + release-hygiene CI test suite (`tests/`).
+3. **User-Supplied Device-Local Prerequisites (Required Before Live Hot-Switch; Not Shipped in Git)**:
    - User-owned legitimate root environment on Stock Android (`su` / KernelSU / Magisk — **no exploit or bypass code is included**; see [SECURITY.md](SECURITY.md)).
-   - Device-local vendor blobs extracted on your own device via `tools/blob_extractor/extract_device_blobs.sh`.
-   - Local Linux rootfs image (Alpine/Debian KDE Plasma 6) and device-matched kernel handoff runtime package for your exact Android GKI build.
+   - An on-device Android Python 3 runtime (e.g., `/data/adb/vivo-native/runtime/usr/bin/python3` or system `python3`) for executing `--provision-carrier`, `--stage-only`, and `--boot` on the tablet.
+   - Device-local vendor blobs extracted via `tools/blob_extractor/extract_device_blobs.sh` **plus** build-matched local Stage C / M3 preparation assets under `/data/adb/vivo-native/releases/current/` (`manifest.json`, `bounded-view.json`, `m3-verify.json`, `daily-initrd-template.cpio.gz` / `initrd-m3-ext4.cpio.gz`, `local-bootstrap.sh`, `original-init`, and pinned Stage C handoff assets for your exact Android 16 `6.12.58` build).
+   - Your locally compiled bridge binaries (`make -C bridges`), locally built clean KDE Plasma 6 ext4 image (`tools/rootfs_builder/build_kde_rootfs.sh`), and locally assembled `release.tar` (`tools/release_builder/build_release_tar.py --original-init <path> --require-original-init`).
 
 ---
 
@@ -132,16 +147,29 @@ cd baremetal-android-linux
 python3 -m unittest discover -s tests -p "test_*.py"
 ```
 
-### 2. One-Click Deploy (Same Device & Version: vivo Pad6 Pro / `SM8850` / `6.12.58`)
+### 2. Local Self-Build & PC Deployment (Same Device & Version: vivo Pad6 Pro `PA2671` / `SM8850` / `DPD2540_A_16.0.13.3.W10` / `6.12.58`)
 ```bash
-# Preview deployment plan without touching the device:
-python3 devices/vivo-pad6-pro-sm8850/deploy-from-pc.py --dry-run
+# Step A: Cross-compile the open-source hardware bridges into bridges/build/ (Linux/ARM64 host):
+make -C bridges CROSS_COMPILE=aarch64-linux-gnu-
 
-# One-click deploy on a fresh matching vivo Pad6 Pro (verifies invariants, extracts local
-# read-only blobs, deploys controller + bml-boot + /sdcard/boot-linux.sh, and when
-# --package is provided, provisions the carrier and runs --stage-only 4-gate checks):
-python3 devices/vivo-pad6-pro-sm8850/deploy-from-pc.py --package /path/to/your-release.tar
+# Step B: Build a clean, zero-PII ARM64 KDE Plasma 6 rootfs image (preview first, then build on Linux):
+sh tools/rootfs_builder/build_kde_rootfs.sh --dry-run
+sudo sh tools/rootfs_builder/build_kde_rootfs.sh --output ./out/kde-rootfs.img
+
+# Step C: Assemble a deterministic, pinned local release.tar (pass your device-local original-init):
+python3 tools/release_builder/build_release_tar.py \
+  --out ./out/release.tar \
+  --original-init /path/to/your-original-init \
+  --require-original-init \
+  --bridges-dir ./bridges/build \
+  --verify-double-build
+
+# Step D: Preview deployment plan (zero device writes), then deploy to a matching prepared tablet:
+python3 devices/vivo-pad6-pro-sm8850/deploy-from-pc.py --dry-run
+python3 devices/vivo-pad6-pro-sm8850/deploy-from-pc.py \
+  --package ./out/release.tar --rootfs ./out/kde-rootfs.img
 ```
+> `deploy-from-pc.py` verifies Stock invariants (`locked=1`, `Verified Boot: green`, `SELinux: Enforcing`, `panic_on_oops=1`), extracts read-only device blobs locally, installs the full `runtime/` + `vivo-nopc-boot` + `/sdcard/boot-linux.sh` safely via `/data/local/tmp` staging, pushes your `release.tar` and `kde-rootfs.img`, and — once your on-device Python 3 runtime and local Stage C / M3 assets are in place — provisions the carrier and runs `--stage-only` 4-gate verification.
 
 ### 3. Port to Another Qualcomm / GKI Device or Android OTA Version
 ```bash
@@ -163,6 +191,8 @@ See the full **[Device & OTA Porting Guide](docs/PORTING_GUIDE.md)**.
 | Architecture & Safety Design | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | [docs/ARCHITECTURE_zh.md](docs/ARCHITECTURE_zh.md) |
 | **Device & OTA Porting Guide** | [docs/PORTING_GUIDE.md](docs/PORTING_GUIDE.md) | [docs/PORTING_GUIDE_zh.md](docs/PORTING_GUIDE_zh.md) |
 | Hardware Support Matrix | [docs/HARDWARE_MATRIX.md](docs/HARDWARE_MATRIX.md) | [docs/HARDWARE_MATRIX_zh.md](docs/HARDWARE_MATRIX_zh.md) |
+| Hardware Bridges (THP2 & Quad-LM) | [bridges/README.md](bridges/README.md) | [bridges/README_zh.md](bridges/README_zh.md) |
+| Clean KDE Rootfs Builder | [tools/rootfs_builder/README.md](tools/rootfs_builder/README.md) | [tools/rootfs_builder/README_zh.md](tools/rootfs_builder/README_zh.md) |
 | Troubleshooting & Known Limits | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | [docs/TROUBLESHOOTING_zh.md](docs/TROUBLESHOOTING_zh.md) |
 | Roadmap (Boot Splash, Fast Switch) | [docs/ROADMAP.md](docs/ROADMAP.md) | [docs/ROADMAP_zh.md](docs/ROADMAP_zh.md) |
 | Contributing | [CONTRIBUTING.md](CONTRIBUTING.md) | [CONTRIBUTING_zh.md](CONTRIBUTING_zh.md) |
