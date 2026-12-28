@@ -9,7 +9,7 @@
 ## What's Fixed in `v0.4.1-preview`
 
 1. **Fixed `KeyError: 'original-safe-return-android'` & Hardcoded Safe-Return SHA-256**:
-   - Added [`core/initrd/original-safe-return-android`](core/initrd/original-safe-return-android) (Apache-2.0, LF, `sh -n` clean) and wired `tools/release_builder/build_release_tar.py` to pack and pin `bml-package/original-safe-return-android` by default (overrideable via `--safe-return-script`).
+   - Added [`core/initrd/original-safe-return-android`](../../core/initrd/original-safe-return-android) (Apache-2.0, LF, `sh -n` clean) and wired `tools/release_builder/build_release_tar.py` to pack and pin `bml-package/original-safe-return-android` by default (overrideable via `--safe-return-script`).
    - Updated `devices/vivo-pad6-pro-sm8850/runtime/initrd.py` (`validate_launch_seed`) to validate `original_safe_return_sha256` dynamically from `PACKAGE-PINS.json` instead of rejecting non-legacy hashes.
 2. **Connected `kde-rootfs.img` to `/mnt/kde_lower` in Stage 2 Mount Plan**:
    - Updated `core/stage2/native_local_stage2.py` (`build_mount_plan`) with a `kde_lower_loop_mount` (`ext4`, `loop,ro`) step targeting `/mnt/kde_lower` from `/data/gsi/baremetal-linux/kde-rootfs.img` (or `/mnt/m3-persist/kde-rootfs.img`), unblocking `overlay_mount` cleanly without manual pre-mounting.

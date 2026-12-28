@@ -27,9 +27,9 @@
 2. **Default `bml_bootstrap.py` Packaging in `tools/release_builder/build_release_tar.py`**:
    - Every locally built `release.tar` now **automatically packs and pins** `bml-package/bml_bootstrap.py` (overrideable via `--bootstrap-py`) and `bml-package/core/stage2/native_local_stage2.py`, reports `has_bml_bootstrap` / `has_python_bin` in the build summary, and preserves byte-identical `--verify-double-build`.
 3. **Expanded Normal-Run & Post-Return Live Evidence (`docs/evidence/`)**:
-   - Added [`docs/evidence/auto-checks-pass-sample.json`](docs/evidence/auto-checks-pass-sample.json) (26/26 live KDE Plasma 6 auto-checks PASS at `uptime 846.56 s`).
-   - Added [`docs/evidence/stock-return-invariants-sample.json`](docs/evidence/stock-return-invariants-sample.json) (post-return Stock Android invariants: `locked_1: true`, `avb_green: true`, `enforcing: true`, `panic_on_oops: "1"`).
-   - Clarified [`docs/evidence/native-return-sample.json`](docs/evidence/native-return-sample.json) as the fail-closed `stage2_failure` error-recovery teardown proof.
+   - Added [`docs/evidence/auto-checks-pass-sample.json`](../evidence/auto-checks-pass-sample.json) (26/26 live KDE Plasma 6 auto-checks PASS at `uptime 846.56 s`).
+   - Added [`docs/evidence/stock-return-invariants-sample.json`](../evidence/stock-return-invariants-sample.json) (post-return Stock Android invariants: `locked_1: true`, `avb_green: true`, `enforcing: true`, `panic_on_oops: "1"`).
+   - Clarified [`docs/evidence/native-return-sample.json`](../evidence/native-return-sample.json) as the fail-closed `stage2_failure` error-recovery teardown proof.
 4. **Expanded Automated Verification (`110 / 110 PASS` across Python 3.10, 3.11 & 3.12)**:
    - Added `tests/test_v040_stage2_bootstrap.py` (10 new tests covering Stage 2 bootstrap pin/seed verification, fail-closed tamper rejection, `--check-plan`/`--dry-run`, default `release.tar` packaging, and Python 3.10 AST compatibility).
 
