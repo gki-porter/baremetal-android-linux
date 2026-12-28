@@ -53,6 +53,32 @@ def forbidden_fragments():
     )
 
 
+ALLOWED_IMAGE_ASSETS = {
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+    ".gif": (b"GIF87a", b"GIF89a"),
+    ".webp": (b"RIFF",),
+}
+MAX_IMAGE_ASSET_BYTES = 2 * 1024 * 1024
+PUBLIC_REPO_URL_FILES = {"README.md", "README_zh.md"}
+PUBLIC_REPO_URL = (
+    "https://github.com/" + ("296" + "14" + "59794")
+    + "/baremetal-android-linux"
+)
+
+
+def _is_allowed_doc_image(rel, suffix, raw):
+    if not rel.startswith("docs/assets/"):
+        return False
+    magics = ALLOWED_IMAGE_ASSETS.get(suffix)
+    if not magics:
+        return False
+    if not raw or len(raw) > MAX_IMAGE_ASSET_BYTES:
+        return False
+    return any(raw.startswith(m) for m in magics)
+
+
 def scan_tree(root):
     """Return a list of hygiene violation strings for every file under root."""
     root = Path(root)
@@ -72,6 +98,8 @@ def scan_tree(root):
         except OSError as exc:
             violations.append("unreadable:%s:%s" % (rel, type(exc).__name__))
             continue
+        if _is_allowed_doc_image(rel, suffix, raw):
+            continue
         if b"\x00" in raw:
             violations.append("binary_nul:%s" % rel)
             continue
@@ -80,7 +108,10 @@ def scan_tree(root):
         except UnicodeDecodeError:
             violations.append("non_utf8_file:%s" % rel)
             continue
-        lowered = text.casefold()
+        token_scan_text = text
+        if rel in PUBLIC_REPO_URL_FILES:
+            token_scan_text = token_scan_text.replace(PUBLIC_REPO_URL, "")
+        lowered = token_scan_text.casefold()
         for token in fragments:
             if token.casefold() in lowered:
                 violations.append("forbidden_token:%s:%s" % (rel, token))

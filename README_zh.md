@@ -13,6 +13,16 @@
 
 > **为什么值得点个 ⭐ Star？** 想象一下：不解锁 Bootloader、不刷启动分区、不等多年主线内核驱动，直接在一台骁龙 8 至尊版 Gen 5 旗舰平板上裸机跑起 **3.8K @ 120 Hz Wayland**、**Adreno 840 Vulkan 1.4 硬件加速**、**13.67 GiB 原生 Linux 内存**、**六扬声器立体声**、**120 FPS 自研原始电容触控桥**，同时流畅运行 **Chromium、IDE、微信、飞书、代理工具**——用完重启直接回到原厂绿锁安卓！而且架构已解耦为通用框架，欢迎一起移植到更多高通 / Android GKI 设备！
 
+### 真机实拍与原生帧缓冲实测截图（锁 BL vivo Pad6 Pro / `SM8850` 直出）
+
+![原生 Linux 6.12.58 Wayland 下 Chromium chrome://gpu 全绿硬件加速截图](docs/assets/kde-chromium-gpu.png)
+*原生 KDE Plasma 6 Wayland（`Linux 6.12.58-android16-6-g0a092cc0037a-abogki521987229-4k`）下 Chromium `chrome://gpu` 实测截图：Canvas、Compositing、OpenGL、Rasterization、Video Decode、WebGL、WebGPU **全绿硬件加速**。*
+
+| 原生 KDE Plasma 6 桌面（3.8K @ 120 Hz） | 原生 Wayland 触控虚拟键盘与中文拼音输入法 |
+|---|---|
+| ![vivo Pad6 Pro 原生 KDE Plasma 6 桌面](docs/assets/kde-desktop.png) | ![触控虚拟键盘与中文拼音候选栏](docs/assets/kde-touch-ime.png) |
+| *原生电量、Wi-Fi、蓝牙、六扬声器音频、亮度控制、桌面应用与一键返回安卓* | *Adreno 840 / Zink 硬件加速 Chromium 下原生触控虚拟键盘与中文拼音候选词* |
+
 ---
 
 ## 明确适用机型与已实测系统版本
@@ -142,7 +152,7 @@
 
 ### 1. 运行离线单元测试与合规卫生扫描
 ```bash
-git clone https://github.com/<your-org>/baremetal-android-linux.git
+git clone https://github.com/2961459794/baremetal-android-linux.git
 cd baremetal-android-linux
 python3 -m unittest discover -s tests -p "test_*.py"
 ```

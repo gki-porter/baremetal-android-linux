@@ -13,6 +13,16 @@
 
 > **Why people star this repo**: Imagine unlocking the full desktop power of a Snapdragon 8 Elite Gen 5 flagship tablet — **3.8K @ 120 Hz Wayland**, **Adreno 840 Vulkan 1.4**, **13.67 GiB native Linux RAM**, **6-speaker stereo**, **120 FPS raw-matrix touch**, **Chromium + IDEs + WeChat + Feishu running side-by-side** — **without unlocking the bootloader, without flashing boot partitions, and without waiting years for mainline Linux drivers**. Reboot, and you're right back in Stock Android.
 
+### Real-Hardware Screenshots (Captured Directly on Locked-Bootloader vivo Pad6 Pro / `SM8850`)
+
+![Chromium chrome://gpu on native Linux 6.12.58 Wayland showing all-green hardware acceleration](docs/assets/kde-chromium-gpu.png)
+*Chromium `chrome://gpu` running natively on KDE Plasma 6 Wayland (`Linux 6.12.58-android16-6-g0a092cc0037a-abogki521987229-4k`): Canvas, Compositing, OpenGL, Rasterization, Video Decode, WebGL, and WebGPU all **Hardware accelerated**.*
+
+| Native KDE Plasma 6 Desktop (`3.8K @ 120 Hz`) | Native Wayland Touch Virtual Keyboard + Pinyin IME |
+|---|---|
+| ![KDE Plasma 6 Desktop on vivo Pad6 Pro](docs/assets/kde-desktop.png) | ![Touch Virtual Keyboard and Chinese Pinyin IME](docs/assets/kde-touch-ime.png) |
+| *Native battery, Wi-Fi, Bluetooth, 6-speaker audio, brightness, desktop apps & one-tap Return to Android* | *Adreno 840 / Zink GPU-accelerated Chromium with native touch virtual keyboard & Chinese Pinyin candidates* |
+
 ---
 
 ## Verified Reference Hardware & Exact Tested Version
@@ -142,7 +152,7 @@ To keep expectations 100% transparent for open-source users and contributors:
 
 ### 1. Run Offline Unit Tests & Hygiene Gate
 ```bash
-git clone https://github.com/<your-org>/baremetal-android-linux.git
+git clone https://github.com/2961459794/baremetal-android-linux.git
 cd baremetal-android-linux
 python3 -m unittest discover -s tests -p "test_*.py"
 ```
