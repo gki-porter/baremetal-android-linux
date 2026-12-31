@@ -58,4 +58,5 @@ else
 obj-m += stagec_payload.o
 stagec_payload-y := stagec_payload_main.o custody.o stream.o
 ccflags-y += -I$(src)
+ccflags-y += -I$(src)/../common
 endif

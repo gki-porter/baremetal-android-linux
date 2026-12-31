@@ -97,6 +97,11 @@ HOST_EPOCH_MIN = 1577836800
 HOST_EPOCH_MAX = 4102444800
 REQUIRED_SESSION_ROLES = ("kwin_wayland", "plasmashell")
 OPTIONAL_SESSION_ROLES = ("maliit-keyboard", "fcitx5")
+PMIC_POWER_MARKERS = ("pmic_pwrkey", "pm8941_pwrkey")
+POWER_KEY_SCAN_INTERVAL = 10.0
+POWER_KEY_ARM_RETRY_INTERVAL = 5.0
+THERMAL_SAMPLE_INTERVAL = 1.0
+THERMAL_INVALID_LIMIT = 2
 RUNTIME_FILES = (
     ("core/__init__.py", False),
     ("core/profile.py", False),
@@ -381,11 +386,33 @@ def _read_mountinfo(path=Path("/proc/self/mountinfo")):
 
 
 def _mount_for(mounts, target):
+    return _top_mount_entry(_mount_entries_for(mounts, target))
+
+
+def _mount_entries_for(mounts, target):
     target_text = _p(target)
-    for entry in mounts:
-        if entry["target"] == target_text:
-            return entry
-    return None
+    return [entry for entry in mounts
+            if isinstance(entry, dict)
+            and entry.get("target") == target_text]
+
+
+def _top_mount_entry(entries):
+    """Return the unambiguous topmost entry of a stacked mount point."""
+    if not entries:
+        return None
+    if len(entries) == 1:
+        return entries[0]
+    mount_ids = [str(entry.get("mount_id")) for entry in entries]
+    if (any(not mount_id.isdigit() for mount_id in mount_ids)
+            or len(set(mount_ids)) != len(mount_ids)):
+        return None
+    # Linux lists a mount stack bottom-to-top and allocates increasing mount
+    # IDs, so both signals must agree on which entry is on top.  Any
+    # disagreement is ambiguous and fails closed.
+    newest_id = max(mount_ids, key=int)
+    if mount_ids[-1] != newest_id:
+        return None
+    return entries[-1]
 
 
 def _dev_node_state(dev_root, name, major, minor, mode):
@@ -806,9 +833,10 @@ def _run_command(argv, timeout=10, env=None, cwd=None):
         return subprocess.CompletedProcess(argv, 127, "", "spawn_failed")
 
 
-def apply_mount_plan(plan, run=None):
+def apply_mount_plan(plan, run=None, mounts_reader=None):
     """Apply the mount plan; return records and owned mount points."""
     run = run or _run_command
+    reader = mounts_reader or _read_mountinfo
     records = []
     owned = []
     result = {"ok": True, "operations": records, "owned_mounts": owned}
@@ -858,7 +886,35 @@ def apply_mount_plan(plan, run=None):
                     result["ok"] = False
                     records.append(record)
                     break
-                owned.append({"id": operation["id"], "target": str(target)})
+                # Capture the fresh mount identity immediately after mounting.
+                # Cleanup compares this ID against the live mount table before
+                # every unmount so a replaced/foreign mount is never removed.
+                # A stacked target (e.g. an owned id=11 overmounted by a
+                # foreign id=12 before this snapshot) is ambiguous: never
+                # record the outer foreign mount as owned.
+                mount_entries = _mount_entries_for(reader(), target)
+                if len(mount_entries) > 1:
+                    owned.append({"id": operation["id"],
+                                  "target": str(target),
+                                  "mount_id": None})
+                    record["ok"] = False
+                    record["reason"] = "stacked_mount_conflict"
+                    record["stacked_mount_ids"] = [
+                        item.get("mount_id") for item in mount_entries]
+                    result["ok"] = False
+                    records.append(record)
+                    break
+                mount_entry = _mount_for(mount_entries, target)
+                mount_id = (None if mount_entry is None
+                            else mount_entry.get("mount_id"))
+                owned.append({"id": operation["id"], "target": str(target),
+                              "mount_id": mount_id})
+                if mount_id is None:
+                    record["ok"] = False
+                    record["reason"] = "mount_identity_missing"
+                    result["ok"] = False
+                    records.append(record)
+                    break
                 records.append(record)
                 continue
         except OSError as exc:
@@ -869,7 +925,7 @@ def apply_mount_plan(plan, run=None):
         if not record["ok"] and operation.get("required"):
             break
     if result["ok"]:
-        mounts = _read_mountinfo()
+        mounts = reader()
         for required_target in (plan["kde_root"], plan["home_target"],
                                 plan["persistent_ext4"]):
             if _mount_for(mounts, required_target) is None:
@@ -1120,7 +1176,6 @@ def _service_plan(package_root):
             "argv": [
                 "python3", "-B",
                 HELPER_ROOT_IN + "/core/audio/pw_agm_mic_bridge.py",
-                "--profile", PROFILE_IN,
                 "--log", "/run/baremetal-linux/mic-bridge.log",
                 "--status", "/run/baremetal-linux/mic-bridge.json",
             ],
@@ -1322,7 +1377,8 @@ def _session_plan(package_root):
             ],
             "safety_reasons": [
                 "debug_cutoff", "local_return_request", "power_long_press",
-                "thermal_zone_critical", "stage2_failure",
+                "thermal_zone_critical", "thermal_telemetry_missing",
+                "thermal_guard_unavailable", "stage2_failure",
             ],
             "manual_return": "uses manual_hard bound; explicit request only",
         },
@@ -1598,7 +1654,6 @@ def _start_audio(kde_root, python_bin, env, children):
             kde_root, "pw_agm_mic_bridge",
             [python_bin, "-B",
              HELPER_ROOT_IN + "/core/audio/pw_agm_mic_bridge.py",
-             "--profile", PROFILE_IN,
              "--log", "/run/baremetal-linux/mic-bridge.log",
              "--status", "/run/baremetal-linux/mic-bridge.json"],
             audio_env, "/run/baremetal-linux/mic-bridge.out.log",
@@ -1861,17 +1916,86 @@ def _stop_children(children, timeout=3.0):
     return {role: child.returncode() for role, child in children.items()}
 
 
-def _unmount_owned(owned_mounts, run=None):
+def _unmount_owned(owned_mounts, run=None, mounts_reader=None):
+    """Unmount only mounts whose live mount identity still matches ownership."""
     run = run or _run_command
+    reader = mounts_reader or _read_mountinfo
     results = []
     for entry in reversed(owned_mounts):
         target = entry["target"]
+        expected_id = entry.get("mount_id")
+
+        def live_mount_state():
+            entries = _mount_entries_for(reader(), target)
+            top = _top_mount_entry(entries)
+            return {
+                "entries": entries,
+                "top": top,
+                "top_id": (None if top is None
+                           else top.get("mount_id")),
+                "stacked": len(entries) > 1,
+                "mount_ids": [item.get("mount_id") for item in entries],
+            }
+
+        def current_mount_id():
+            return live_mount_state()["top_id"]
+
+        def identity_mismatch():
+            state = live_mount_state()
+            if state["stacked"]:
+                # Never issue umount against a path with multiple mount
+                # records unless our owned mount is the unambiguous topmost
+                # entry; otherwise umount could remove a foreign overmount.
+                if (state["top"] is None or expected_id is None
+                        or str(state["top_id"]) != str(expected_id)):
+                    return {"reason": "stacked_mount_conflict",
+                            "mount_id_changed": True,
+                            "current_mount_id": state["top_id"],
+                            "stacked_mount_ids": state["mount_ids"]}
+            if expected_id is None:
+                return {"reason": "mount_identity_missing",
+                        "mount_id_changed": True,
+                        "current_mount_id": state["top_id"]}
+            current = state["top_id"]
+            if current is None or str(current) != str(expected_id):
+                return {"reason": "owned_mount_changed",
+                        "mount_id_changed": True,
+                        "current_mount_id": current}
+            return None
+
+        record = {"id": entry["id"], "target": target,
+                  "expected_mount_id": expected_id}
+        mismatch = identity_mismatch()
+        if mismatch is not None:
+            record.update(mismatch)
+            record.update({"returncode": None, "attempts": 0,
+                           "ok": False})
+            results.append(record)
+            continue
         done = run(["umount", target], timeout=10)
+        attempts = 1
         if done.returncode != 0:
+            mismatch = identity_mismatch()
+            if mismatch is not None:
+                record.update(mismatch)
+                record.update({"returncode": done.returncode,
+                               "attempts": attempts, "ok": False})
+                results.append(record)
+                continue
             done = run(["umount", "-l", target], timeout=10)
-        results.append({"id": entry["id"], "target": target,
-                        "returncode": done.returncode,
-                        "ok": done.returncode == 0})
+            attempts = 2
+        ok = done.returncode == 0
+        remaining_state = live_mount_state()
+        remaining = remaining_state["top_id"]
+        still_owned = (expected_id is not None
+                       and any(str(item) == str(expected_id)
+                               for item in remaining_state["mount_ids"]))
+        if ok and still_owned:
+            ok = False
+            record["reason"] = "unmount_readback"
+        record.update({"returncode": done.returncode, "attempts": attempts,
+                       "current_mount_id": remaining, "ok": ok})
+        results.append(record)
     return results
 
 
@@ -1944,33 +2068,207 @@ def _invoke_safe_return(package_root, kde_root):
     return {"status": "not_present"}
 
 
+def _ordered_power_rows(rows):
+    """Order PMIC power-key nodes before any other KEY_POWER node."""
+    def key(row):
+        name = (row.get("name") or "").lower()
+        return (0 if "pwrkey" in name else 1, str(row.get("event") or ""))
+    return sorted(
+        (dict(row) for row in rows
+         if isinstance(row, dict) and row.get("event")), key=key)
+
+
+def _power_key_node_readable(row):
+    """Return whether a power-key event node exists and is readable now."""
+    path = row.get("event") if isinstance(row, dict) else None
+    if not isinstance(path, str) or not path:
+        return False
+    try:
+        return os.path.exists(path) and os.access(path, os.R_OK)
+    except OSError:
+        return False
+
+
+def _power_key_snapshot(powerkey, keys, state, now_mono):
+    """Discover and arm late-arriving power-key nodes on a bounded cadence.
+
+    Existing FDs are never closed or reopened: only newly discovered paths
+    that are absent from ``keys.armed_events`` are handed to ``keys.arm``.
+    Discovery is rate-limited to once per 10 s while the PMIC node is missing
+    and arm attempts to once per 5 s.
+    """
+    cached = state.get("rows")
+    rows = ([dict(row) for row in cached
+             if isinstance(row, dict) and row.get("event")]
+            if isinstance(cached, (list, tuple)) else [])
+    has_pmic = any(
+        any(marker in (row.get("name") or "").lower()
+            for marker in PMIC_POWER_MARKERS)
+        for row in rows)
+    next_scan = state.get("next_scan", 0.0)
+    due = (not isinstance(next_scan, (int, float))
+           or now_mono >= next_scan)
+    if due and (not rows or not has_pmic):
+        state["next_scan"] = now_mono + POWER_KEY_SCAN_INTERVAL
+        try:
+            fresh = powerkey.discover_power_keys()
+        except (OSError, ValueError, TypeError):
+            fresh = []
+        merged = {row["event"]: row for row in rows}
+        for row in fresh if isinstance(fresh, (list, tuple)) else ():
+            if isinstance(row, dict) and row.get("event"):
+                merged[row["event"]] = dict(row)
+        if merged:
+            rows = _ordered_power_rows(merged.values())
+    if rows:
+        state["rows"] = rows
+    armed = getattr(keys, "armed_events", None)
+    if isinstance(armed, (list, tuple, set, frozenset)):
+        armed_set = set(armed)
+        unarmed = [row for row in rows if row.get("event") not in armed_set]
+    else:
+        unarmed = [] if getattr(keys, "fds", None) else list(rows)
+    arm_due = now_mono >= state.get("next_arm", 0.0)
+    if rows and unarmed and arm_due:
+        state["arm_attempted"] = True
+        state["next_arm"] = now_mono + POWER_KEY_ARM_RETRY_INTERVAL
+        try:
+            keys.arm([
+                dict(row, readable=_power_key_node_readable(row))
+                for row in unarmed
+            ])
+        except (OSError, ValueError):
+            keys.arm_error = "power_key_arm_failed"
+    elif not rows and not getattr(keys, "fds", None):
+        keys.arm_error = "power_key_event_missing"
+    elif (getattr(keys, "fds", None)
+          and getattr(keys, "arm_error", None)
+          == "power_key_event_missing"):
+        keys.arm_error = None
+    return rows
+
+
+def _thermal_unavailable_verdict(status, error=None, failures=0,
+                                 return_required=False):
+    """Explicit non-safe thermal verdict when no fresh sample exists."""
+    return {
+        "safe_to_continue": False,
+        "return_required": bool(return_required),
+        "reasons": [{"code": status}],
+        "thermal": {
+            "zones": [],
+            "valid_zone_count": 0,
+            "warning_zones": [],
+            "critical_zones": [],
+            "next_states": {},
+        },
+        "available": False,
+        "fresh": False,
+        "status": status,
+        "error": error,
+        "consecutive_failures": failures,
+    }
+
+
+def _thermal_verdict_fresh(verdict):
+    """A verdict is fresh with a valid zone or an explicit critical verdict."""
+    if not isinstance(verdict, dict):
+        return False
+    if verdict.get("return_required") is True:
+        return True
+    thermal = verdict.get("thermal")
+    if not isinstance(thermal, dict):
+        return False
+    try:
+        return int(thermal.get("valid_zone_count", 0)) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 def _safe_return(package_root, kde_root, reason, boot_pin, run_marker,
                  children, pkeys, owned_mounts, safety_status):
-    records = {}
-    records["reason"] = _persist_return_reason(
-        package_root, reason, boot_pin, run_marker, safety_status)
-    records["children"] = _stop_children(children) if children else {}
+    """Best-effort teardown; ``ok`` is false on any failed cleanup phase."""
+    records = {"ok": True, "failures": [], "warnings": [],
+               "safety_status": safety_status}
+
+    def fail(code):
+        records["failures"].append(str(code))
+        records["ok"] = False
+
+    try:
+        records["reason"] = _persist_return_reason(
+            package_root, reason, boot_pin, run_marker, safety_status)
+        if (not isinstance(records["reason"], dict)
+                or records["reason"].get("ok") is not True):
+            fail("persist_return_reason")
+    except BaseException as exc:
+        records["reason"] = {"ok": False, "error": type(exc).__name__}
+        fail("persist_return_reason:" + type(exc).__name__)
+    try:
+        records["children"] = _stop_children(children) if children else {}
+    except BaseException as exc:
+        records["children"] = {}
+        fail("stop_children:" + type(exc).__name__)
     if pkeys is not None:
         try:
             pkeys.close()
-        except (OSError, ValueError):
-            pass
-        records["powerkeys"] = "closed"
-    records["unmounts"] = _unmount_owned(owned_mounts)
+            records["powerkeys"] = "closed"
+        except BaseException as exc:
+            records["powerkeys"] = {"ok": False,
+                                    "error": type(exc).__name__}
+            fail("powerkeys_close:" + type(exc).__name__)
+    try:
+        records["unmounts"] = _unmount_owned(owned_mounts)
+    except BaseException as exc:
+        records["unmounts"] = [{"ok": False,
+                                "error": type(exc).__name__}]
+        fail("unmounts:" + type(exc).__name__)
+    for item in records.get("unmounts") or ():
+        if isinstance(item, dict) and item.get("ok") is not True:
+            fail("unmount:%s:%s" % (
+                item.get("id"), item.get("reason")
+                or item.get("error") or "failed"))
     try:
         teardown = __import__(
             "core.handoff.teardown_return_fix", fromlist=["*"])
         records["return_mounts"] = teardown.release_return_mounts(
             type("W", (), {"kde": KDE_ROOT})())
-    except Exception as exc:
+        if (not isinstance(records["return_mounts"], dict)
+                or records["return_mounts"].get("ok") is not True):
+            fail("return_mounts")
+    except BaseException as exc:
         records["return_mounts"] = {"ok": False,
                                     "error": type(exc).__name__}
-    records["return_intent_written"] = _write_return_intent(
-        reason, boot_pin, run_marker, {
-            "children": list(records["children"].keys()),
-            "unmounts": len(records["unmounts"]),
-        })
-    records["safe_return"] = _invoke_safe_return(package_root, kde_root)
+        fail("return_mounts:" + type(exc).__name__)
+    try:
+        records["return_intent_written"] = _write_return_intent(
+            reason, boot_pin, run_marker, {
+                "children": list(records["children"].keys()),
+                "unmounts": len(records["unmounts"]),
+            })
+        if records["return_intent_written"] is not True:
+            records["warnings"].append("return_intent_not_written")
+    except BaseException as exc:
+        records["return_intent_written"] = False
+        fail("return_intent:" + type(exc).__name__)
+    try:
+        records["safe_return"] = _invoke_safe_return(
+            package_root, kde_root)
+    except BaseException as exc:
+        records["safe_return"] = {"status": "error",
+                                  "error": type(exc).__name__}
+        fail("safe_return_exception:" + type(exc).__name__)
+    safe_return = records["safe_return"]
+    if not isinstance(safe_return, dict):
+        fail("safe_return_status")
+    elif safe_return.get("status") == "invoked":
+        returncode = safe_return.get("returncode")
+        if returncode != 0:
+            fail("safe_return_helper_rc:" + str(returncode))
+    elif safe_return.get("status") == "not_present":
+        fail("safe_return_helper_not_present")
+    else:
+        fail("safe_return_status")
     return records
 
 
@@ -2011,6 +2309,10 @@ def run_live(args, package_root):
     owned_mounts = []
     reason = "stage2_failure"
     detail = {}
+    run_ok = False
+    thermal_state = _thermal_unavailable_verdict("not_initialized")
+    power_state = {"rows": [], "next_scan": 0.0, "next_arm": 0.0,
+                   "arm_attempted": False}
     try:
         _require(_boot_sha16() == boot_pin, "boot_changed")
         dev_result = repair_dev_nodes()
@@ -2048,9 +2350,14 @@ def run_live(args, package_root):
             pkeys = powerkey.PowerKeys(
                 keys_found, allow_empty=True, dpms=dpms)
             pkeys.activate()
+            power_state["rows"] = [
+                dict(row) for row in keys_found
+                if isinstance(row, dict) and row.get("event")]
+            power_state["next_scan"] = 0.0
+            power_state["next_arm"] = 0.0
             detail["powerkeys"] = {
-                "armed_events": list(pkeys.armed_events),
-                "active": bool(pkeys.fds),
+                "armed_events": list(getattr(pkeys, "armed_events", [])),
+                "active": bool(getattr(pkeys, "fds", [])),
             }
         except (OSError, ValueError) as exc:
             pkeys = None
@@ -2058,15 +2365,22 @@ def run_live(args, package_root):
                 "active": False, "error": type(exc).__name__}
         try:
             tg = thermal.ThermalGuard(profile)
-        except (OSError, ValueError):
+            detail["thermal"] = {"status": "initialized", "fresh": False}
+        except (OSError, ValueError) as exc:
             tg = None
+            detail["thermal"] = {
+                "status": "init_failed", "fresh": False,
+                "error": type(exc).__name__}
+            thermal_state = _thermal_unavailable_verdict(
+                "thermal_guard_unavailable", error=type(exc).__name__,
+                failures=0, return_required=True)
+            raise Stage2Error("thermal_guard_unavailable") from None
         detail["session"] = _start_session(
             KDE_ROOT, Python_bin, session_env, children)
         started_mono = time.monotonic()
         started_up = _uptime()
         last_thermal = 0.0
-        thermal_state = {"safe_to_continue": True,
-                         "return_required": False, "reasons": []}
+        thermal_failures = 0
         missing_ticks = 0
         while True:
             now_mono = time.monotonic()
@@ -2080,6 +2394,21 @@ def run_live(args, package_root):
                 break
             if pkeys is not None:
                 try:
+                    rows = _power_key_snapshot(
+                        powerkey, pkeys, power_state, now_mono)
+                    detail["powerkeys"] = {
+                        "armed_events": list(
+                            getattr(pkeys, "armed_events", [])),
+                        "active": bool(getattr(pkeys, "fds", [])),
+                        "discovered_events": [
+                            row.get("event") for row in rows],
+                        "arm_attempted": bool(
+                            power_state.get("arm_attempted")),
+                        "arm_error": getattr(pkeys, "arm_error", None),
+                    }
+                except (OSError, ValueError, TypeError) as exc:
+                    detail["powerkey_scan_error"] = type(exc).__name__
+                try:
                     held = pkeys.seconds(now_mono)
                 except (OSError, ValueError) as exc:
                     detail["powerkey_error"] = type(exc).__name__
@@ -2087,14 +2416,52 @@ def run_live(args, package_root):
                 if held >= 3.0:
                     reason = "power_long_press"
                     break
-            if tg is not None and now_mono - last_thermal >= 1.0:
+            if (tg is not None
+                    and now_mono - last_thermal >= THERMAL_SAMPLE_INTERVAL):
                 last_thermal = now_mono
                 try:
                     zones = thermal.scan_thermal_zones()
-                    thermal_state = tg.sample(zones, _read_battery_temp_c())
-                except (OSError, ValueError):
-                    pass
-                if thermal_state.get("return_required") is True:
+                    verdict = tg.sample(zones, _read_battery_temp_c())
+                    if not _thermal_verdict_fresh(verdict):
+                        raise ValueError("thermal_no_valid_zones")
+                    thermal_failures = 0
+                    thermal_state = dict(verdict)
+                    thermal_state["fresh"] = True
+                    thermal_state["status"] = "ok"
+                    thermal_state["sampled_up"] = round(up, 3)
+                    thermal_block = thermal_state.get("thermal")
+                    detail["thermal"] = {
+                        "status": "ok",
+                        "fresh": True,
+                        "valid_zone_count": (
+                            thermal_block.get("valid_zone_count", 0)
+                            if isinstance(thermal_block, dict) else 0),
+                        "safe_to_continue":
+                            thermal_state.get("safe_to_continue"),
+                        "return_required":
+                            thermal_state.get("return_required"),
+                    }
+                except (OSError, ValueError, TypeError) as exc:
+                    thermal_failures += 1
+                    thermal_state = _thermal_unavailable_verdict(
+                        "thermal_telemetry_missing",
+                        error=type(exc).__name__,
+                        failures=thermal_failures,
+                        return_required=(
+                            thermal_failures >= THERMAL_INVALID_LIMIT))
+                    detail["thermal"] = {
+                        "status": "sample_failed",
+                        "fresh": False,
+                        "error": type(exc).__name__,
+                        "consecutive_failures": thermal_failures,
+                        "return_required": (
+                            thermal_failures >= THERMAL_INVALID_LIMIT),
+                    }
+                    if thermal_failures >= THERMAL_INVALID_LIMIT:
+                        reason = "thermal_telemetry_missing"
+                        break
+                if (thermal_failures == 0
+                        and thermal_state.get("return_required") is True):
                     reason = "thermal_zone_critical"
                     break
             required_alive = True
@@ -2139,31 +2506,55 @@ def run_live(args, package_root):
                         thermal_state.get("safe_to_continue"),
                     "return_required":
                         thermal_state.get("return_required"),
+                    "fresh": thermal_state.get("fresh"),
+                    "status": thermal_state.get("status"),
                 },
-                "powerkeys_active": bool(pkeys is not None),
+                "powerkeys_active": bool(
+                    pkeys is not None
+                    and getattr(pkeys, "fds", None)),
+                "powerkeys_armed": list(
+                    getattr(pkeys, "armed_events", []))
+                if pkeys is not None else [],
                 "next_cutoff_up": timers["cutoff"],
                 "started_up": round(started_up, 3),
             })
             time.sleep(0.5)
-        status["ok"] = reason in ("debug_cutoff", "local_return_request",
-                                  "session_complete")
+        run_ok = reason in ("debug_cutoff", "local_return_request",
+                            "session_complete")
         status["reason"] = reason
     except BaseException as exc:
         reason = (exc.reason if isinstance(exc, Stage2Error)
                   else "stage2_failure")
         detail["error"] = reason
-        status["ok"] = False
+        run_ok = False
         status["reason"] = reason
     finally:
         try:
             detail["teardown"] = _safe_return(
                 package_root, KDE_ROOT, reason, boot_pin, run_marker,
-                children, pkeys, owned_mounts,
-                {"thermal": {"safe_to_continue":
-                             detail.get("clock") is not None}})
+                children, pkeys, owned_mounts, thermal_state)
         except BaseException as exc:
-            detail["teardown"] = {"ok": False,
-                                  "error": type(exc).__name__}
+            detail["teardown"] = {
+                "ok": False,
+                "failures": ["teardown_exception:" + type(exc).__name__],
+                "error": type(exc).__name__}
+        teardown = detail.get("teardown")
+        teardown_ok = (isinstance(teardown, dict)
+                       and teardown.get("ok") is True)
+        status["teardown_ok"] = teardown_ok
+        if not teardown_ok:
+            failures = []
+            if isinstance(teardown, dict):
+                failures = [str(item) for item in
+                            (teardown.get("failures") or [])]
+            if not failures:
+                failures = [str(
+                    (teardown or {}).get("error") or "teardown_failed")]
+            status["teardown_failures"] = failures
+            status["failure"] = "teardown_failed"
+            detail["teardown_failure"] = "teardown_failed"
+            detail.setdefault("failure", "teardown_failed")
+        status["ok"] = bool(run_ok and teardown_ok)
         status["finished_up"] = round(_uptime(), 3)
         status["detail"] = detail
         try:

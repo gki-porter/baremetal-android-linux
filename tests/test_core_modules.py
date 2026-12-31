@@ -1095,7 +1095,6 @@ class ThermalTest(unittest.TestCase):
 class AudioTest(unittest.TestCase):
     def setUp(self):
         self.profile = load_profile(REF_PATH)
-        audio.configure_from_profile(self.profile)
 
     def test_controls_event_filter_and_parsers(self):
         self.assertEqual(len(audio.DOUBLE_MIC_CONTROLS), 18)
@@ -1128,12 +1127,13 @@ class AudioTest(unittest.TestCase):
         self.assertTrue(audio.source_output_active(outputs, "0"))
         self.assertFalse(audio.source_output_active(outputs, "1"))
         self.assertFalse(audio.source_output_active(outputs, None))
-        self.assertEqual(audio.AUDIO_DEFAULTS["source_name"],
-                         "vivo_pad_mic")
-        template = load_profile(TPL_PATH)
-        audio.configure_from_profile(template)
-        self.assertEqual(len(audio.DOUBLE_MIC_CONTROLS), 1)
-        audio.configure_from_profile(self.profile)
+        self.assertTrue(audio.is_peak_monitor_stream(
+            {"media.name": '"PlasmaPA-VolumeMeter"',
+             "application.name": '"plasmashell"'}))
+        self.assertFalse(audio.is_peak_monitor_stream(
+            {"media.name": '"Audio recording"',
+             "application.name": '"Chromium"'},
+            "s16le 2ch 48000Hz"))
 
 
 class HandoffTest(unittest.TestCase):

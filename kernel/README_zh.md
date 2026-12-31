@@ -7,6 +7,7 @@ aarch64 内核的树外内核模块。
 
 | 目录 | 用途 |
 |---|---|
+| `common/` | 两个 Stage C 模块共用的托管、流式读写与控制上下文源码。各模块目录保留一行同目录 include 包装，使既有 Kbuild 与生成器调用无需改变构建布局即可解析头文件与目标文件。 |
 | `stagec_joint/` | Stage C 内存托管、载荷流式读写、别名扫描、候选页表构建/校验与交接入口模块（`stagec_joint.ko`）。包含以纯文本汇编数据形式保存的已审查 ARM64 入口页。 |
 | `ram16g_ro_ledger/` | 只读物理页账本诊断模块（`ram16g_ro_ledger.ko`）：在 Stock 内核上收集 KGSL/IOMMU/mem_buf 物理页区间，并通过 `/proc/ram16g_ro_ledger` 输出四门禁账本报告。 |
 | `vhp/` | 洁净室实现的 Movable 区物理内存热插拔辅助模块（`vhp.ko`）。通过 GPL 导出的 `add_memory()` 接口显式热插拔对齐的物理内存区间，不使用任何厂商私有二进制或固件接口。 |

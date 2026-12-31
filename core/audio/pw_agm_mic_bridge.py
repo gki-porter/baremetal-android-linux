@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""On-demand PipeWire microphone bridge (configurable dual-mic profile).
+"""On-demand PipeWire microphone bridge for vivo Pad6 Pro (D2 WCD939x double-mic).
 
-Registers a non-virtual PipeWire source backed by a FIFO.  While no
-application records from it, no capture process runs and no capture mixer
-control is modified (zero idle CPU / no DSP wakeup).  When a source-output
-attaches, the bridge spawns the profile's capture producer, which applies the
-configured capture controls, streams raw PCM into the FIFO and restores the
-controls on exit.  Capture stops cleanly after the last consumer disappears
-or immediately when a configured sleep lock exists, after which the bridge
-verifies all controls and the read-only speaker guard against the baseline.
+Registers a non-virtual PipeWire source `vivo_pad_mic` (48 kHz / 2ch / S16LE)
+backed by a FIFO.  While no application records from it, no capture process
+runs and no capture mixer control is modified (no ADSP wakeup).  When a
+source-output attaches to the source, the bridge spawns `agm_mic_stream`
+(which applies the 18 Stock double-mic WCD939x capture controls, streams raw
+PCM into the FIFO and restores the controls on exit).  Three seconds after
+the last consumer disappears -- or immediately when /tmp/vivo-s2idle.lock is
+present -- capture stops cleanly and the bridge verifies the 18 controls and
+the read-only speaker guard against the idle baseline.
 
-Mixer control tables, paths, card/device IDs and sleep-lock paths come from
-``DeviceProfile.audio``; no device constants are hard-coded here.
+Never writes TX_SWR_DMIC Enable, TFA/RX/SmartPA/stereo controls, speaker
+routing, or any boot/frozen input.
 """
 from __future__ import annotations
 
@@ -34,7 +35,7 @@ from pathlib import Path
 
 STOP = False
 
-# rev: only complete Pulse/PipeWire subscribe event types may wake the
+# FIX738-G: only complete Pulse/PipeWire subscribe event types may wake the
 # expensive consumer query.  LC_ALL=C is enforced by pulse_env().
 EVENT_RE = re.compile(r"\bon (source-output|source|server)(?:\s|$)")
 SUBSCRIBER_BACKOFF = (1.0, 2.0, 5.0, 10.0)
@@ -72,84 +73,40 @@ READONLY_MONITOR_CONTROLS = [
     'TX_SWR_DMIC Enable', 'TX_DEC1 Volume', 'TX_DEC2 Volume',
 ]
 
+# FIX741: KDE Plasma's org.kde.plasma.volume applet instantiates a
+# PulseAudioQt::VolumeMonitor for every visible VolumeSlider.  For a Source
+# (vivo_pad_mic is made the default source below), VolumeMonitor opens a
+# PA_STREAM_PEAK_DETECT record stream named "PlasmaPA-VolumeMeter" on that
+# source.  Treating that UI meter as a real recorder starts agm_mic_stream;
+# closing it invokes spf_core_apm_close_all and tears down the active agmplay
+# playback graph.  Ignore these peak-detect/monitor streams when deciding
+# whether a real capture consumer is recording.
+PEAK_MONITOR_MEDIA_NAMES = (
+    'plasmapa-volumemeter',
+    'plasma-pa-volumemeter',
+    'plasmapa_volumemeter',
+    'volumemonitor',
+    'peak detect',
+    'peak-detect',
+    'peak_detect',
+)
+PEAK_MONITOR_CLIENTS = (
+    'plasmashell',
+    'org.kde.plasmashell',
+    'org.kde.plasma.volume',
+    'plasma-pa',
+    'plasmapa',
+    'pavucontrol',
+)
+PEAK_MONITOR_NAME_MARKERS = ('volumemeter', 'peak')
+PEAK_MONITOR_1CH_MAX_RATE_HZ = 50.0
+PEAK_MONITOR_CLIENT_MAX_RATE_HZ = 100.0
+
 AGM_SHIMS = [
     'libar_osal_shmem_db.so', 'libatsdlsguard.so', 'libagminittrace.so',
     'libagmcalllog.so', 'libgslsendprobe.so', 'libagmgate.so',
     'libmixeropen_plugin.so', 'libpcmopen_plugin.so',
 ]
-
-AUDIO_DEFAULTS = {
-    'source_name': 'baremetal_mic',
-    'source_description': 'BareMetal Linux Microphones',
-    'fifo': '/run/baremetal-linux/mic-bridge/mic.fifo',
-    'run_dir': '/run/baremetal-linux/mic-bridge',
-    'producer': '/opt/baremetal-audio/bin/agm_mic_stream',
-    'agm_lib': '/opt/baremetal-audio/lib',
-    'pcm_shim': '/opt/baremetal-audio/lib/libpcmopen_plugin.so',
-    'be_shim': '/opt/baremetal-audio/lib/libagmbech2.so',
-    'card': 100,
-    'device': 101,
-    'rate': 48000,
-    'channels': 2,
-    'control_card': '0',
-    'intf': 'CODEC_DMA-LPAIF_RXTX-TX-3',
-    'dkv': '0xA3000001',
-    'skv': '0xB1000001',
-    'backend_conf': '/etc/backend_conf.xml',
-    'idle_stop': 3.0,
-    'fifo_wait': 5.0,
-    'sleep_lock': [
-        '/tmp/baremetal-s2idle.lock',
-        '/proc/1/root/tmp/baremetal-s2idle.lock',
-        '/proc/1/root/mnt/alpine/tmp/baremetal-s2idle.lock',
-    ],
-}
-
-
-def configure_from_profile(profile):
-    """Apply audio controls, paths and capture topology from DeviceProfile."""
-    global DOUBLE_MIC_CONTROLS, SPEAKER_GUARD_CONTROLS
-    global READONLY_MONITOR_CONTROLS, AGM_SHIMS, AUDIO_DEFAULTS
-    section = profile.section("audio")
-    controls = [(row["name"], row["value"])
-                for row in section["controls"]]
-    DOUBLE_MIC_CONTROLS = controls
-    SPEAKER_GUARD_CONTROLS = list(section.get("speaker_guard_controls", []))
-    READONLY_MONITOR_CONTROLS = list(
-        section.get("readonly_monitor_controls", []))
-    AGM_SHIMS = list(section.get("shims", []))
-    defaults = dict(AUDIO_DEFAULTS)
-    for key in ('source_name', 'source_description', 'fifo', 'runtime_dir',
-                'producer', 'agm_lib', 'pcm_shim', 'be_shim', 'card',
-                'device', 'rate', 'channels', 'control_card', 'intf',
-                'dkv', 'skv', 'backend_conf'):
-        if key == 'runtime_dir':
-            if 'runtime_dir' in section:
-                defaults['run_dir'] = section['runtime_dir']
-            continue
-        if key in section:
-            defaults[key] = section[key]
-    defaults['idle_stop'] = float(section.get('idle_stop_s',
-                                              defaults['idle_stop']))
-    defaults['fifo_wait'] = float(section.get('fifo_wait_s',
-                                              defaults['fifo_wait']))
-    if section.get('sleep_locks'):
-        defaults['sleep_lock'] = list(section['sleep_locks'])
-    AUDIO_DEFAULTS = defaults
-
-
-def configure_from_env(env=None):
-    import os as _os
-    env = _os.environ if env is None else env
-    path = env.get('BML_PROFILE') or env.get('BML_DEVICE_PROFILE')
-    if not path:
-        return False
-    try:
-        from ..profile import load_profile
-    except ImportError:
-        from core.profile import load_profile
-    configure_from_profile(load_profile(path))
-    return True
 
 _UUID_RE = re.compile(r'(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b')
 
@@ -180,7 +137,7 @@ def pulse_env(base=None):
     env = dict(os.environ if base is None else base)
     env['XDG_RUNTIME_DIR'] = '/tmp/xdg'
     env['PULSE_SERVER'] = 'unix:/tmp/xdg/pulse/native'
-    # rev: stable event text regardless of the inherited locale.
+    # FIX738-G1: stable event text regardless of the inherited locale.
     env['LC_ALL'] = 'C'
     env['LANG'] = 'C'
     return env
@@ -296,6 +253,144 @@ def source_output_active(text, source_index):
     return False
 
 
+def _clean_property(value):
+    return str(value or '').strip().strip('"\'').strip().lower()
+
+
+def parse_source_outputs_full(text):
+    """Parse full `pactl list source-outputs` blocks (PulseAudio/PipeWire)."""
+    blocks = []
+    current = None
+    in_properties = False
+    for raw in (text or '').splitlines():
+        stripped = raw.strip()
+        header = re.match(r'^Source Output #(\d+)$', stripped)
+        if header:
+            if current is not None:
+                blocks.append(current)
+            current = {'id': header.group(1), 'source': None,
+                       'source_text': '', 'sample_spec': '',
+                       'properties': {}}
+            in_properties = False
+            continue
+        if current is None or not stripped:
+            continue
+        if stripped == 'Properties:':
+            in_properties = True
+            continue
+        if not in_properties:
+            if stripped.lower().startswith('source:'):
+                value = stripped.split(':', 1)[1].strip().strip('"\'')
+                current['source_text'] = value
+                digits = re.match(r'^(\d+)\b', value)
+                if digits:
+                    current['source'] = digits.group(1)
+            elif stripped.lower().startswith('sample specification:'):
+                current['sample_spec'] = stripped.split(':', 1)[1].strip()
+            continue
+        if '=' in stripped:
+            key, value = stripped.split('=', 1)
+            key = key.strip().lower()
+            if key:
+                current['properties'][key] = value.strip()
+    if current is not None:
+        blocks.append(current)
+    return blocks
+
+
+def _peak_monitor_sample_spec(sample_spec, properties=None):
+    """Extract (rate_hz, channels) from a Pulse/PipeWire sample spec."""
+    text = str(sample_spec or '')
+    rate = None
+    channels = None
+    rate_match = re.search(r'(\d+(?:\.\d+)?)\s*hz\b', text, re.I)
+    if rate_match:
+        rate = float(rate_match.group(1))
+    chan_match = re.search(r'(\d+)\s*ch(?:annels?)?\b', text, re.I)
+    if chan_match:
+        channels = int(chan_match.group(1))
+    if isinstance(properties, dict):
+        if rate is None:
+            raw_rate = _clean_property(properties.get('format.rate'))
+            try:
+                if raw_rate:
+                    parsed_rate = float(raw_rate)
+                    if parsed_rate > 0:
+                        rate = parsed_rate
+            except ValueError:
+                pass
+        if channels is None:
+            raw_channels = _clean_property(properties.get('format.channels'))
+            try:
+                if raw_channels:
+                    channels = int(raw_channels)
+            except ValueError:
+                pass
+    return rate, channels
+
+
+def is_peak_monitor_stream(properties, sample_spec=None):
+    """True only for explicit PlasmaPA-VolumeMeter / peak-detect streams."""
+    properties = properties if isinstance(properties, dict) else {}
+    media_name = _clean_property(properties.get('media.name'))
+    if media_name in PEAK_MONITOR_MEDIA_NAMES:
+        return True
+    rate_hz, channels = _peak_monitor_sample_spec(sample_spec, properties)
+    if (channels == 1 and rate_hz is not None
+            and 0 < rate_hz <= PEAK_MONITOR_1CH_MAX_RATE_HZ):
+        return True
+    plasma_client = False
+    for key in ('application.process.binary', 'application.name',
+                'application.id'):
+        if _clean_property(properties.get(key)) in PEAK_MONITOR_CLIENTS:
+            plasma_client = True
+            break
+    if not plasma_client:
+        return False
+    if _clean_property(properties.get('media.role')) == 'event':
+        return True
+    if (rate_hz is not None
+            and 0 < rate_hz <= PEAK_MONITOR_CLIENT_MAX_RATE_HZ):
+        return True
+    for key in ('media.name', 'node.name', 'stream.name', 'client.name'):
+        value = _clean_property(properties.get(key))
+        if value and any(marker in value
+                         for marker in PEAK_MONITOR_NAME_MARKERS):
+            return True
+    return False
+
+
+def source_output_activity(text, source_index, source_name=None):
+    """Return (has_real_consumer, ignored_peak_monitor_streams).
+
+    Full details are required to distinguish Plasma's temporary
+    PlasmaPA-VolumeMeter record stream from a real recording application.
+    Short listings cannot carry stream properties, so they fall back to the
+    historical behavior.
+    """
+    blocks = parse_source_outputs_full(text)
+    if not blocks:
+        return source_output_active(text, source_index), 0
+    if source_index is None:
+        return False, 0
+    want = str(source_index)
+    want_name = str(source_name) if source_name else None
+    active = False
+    ignored = 0
+    for item in blocks:
+        index_match = item.get('source') == want
+        name_match = (want_name is not None
+                      and item.get('source_text') == want_name)
+        if not (index_match or name_match):
+            continue
+        if is_peak_monitor_stream(item.get('properties', {}),
+                                  item.get('sample_spec')):
+            ignored += 1
+        else:
+            active = True
+    return active, ignored
+
+
 # --------------------------------------------------------------------------
 # Bridge
 # --------------------------------------------------------------------------
@@ -337,6 +432,7 @@ class MicBridge:
         self.monitor_baseline = {}
         self.last_status_write = 0.0
         self.last_source_check = 0.0
+        self.peak_monitor_ignored = False
 
     # ---- logging / status -------------------------------------------------
     def log(self, msg):
@@ -386,7 +482,7 @@ class MicBridge:
     def refresh_source_index(self):
         """Three-state check: present / absent / query_failed.
 
-        rev boundary 2: a failed query never leaves a stale index marked
+        FIX738-G boundary 2: a failed query never leaves a stale index marked
         valid, and only a proven absent source authorizes a module load.
         """
         rc, out = self.pulse(['list', 'short', 'sources'])
@@ -677,10 +773,18 @@ class MicBridge:
             if self.source_query_status == 'absent':
                 return False
             return None
-        rc, out = self.pulse(['list', 'short', 'source-outputs'])
+        rc, out = self.pulse(['list', 'source-outputs'])
         if rc != 0:
             return None
-        return source_output_active(out, self.source_index)
+        active, ignored_peak = source_output_activity(
+            out, self.source_index, self.a.source_name)
+        if ignored_peak and not active:
+            if not self.peak_monitor_ignored:
+                self.log('MIC_IGNORE_PEAK_MONITOR count=%d' % ignored_peak)
+            self.peak_monitor_ignored = True
+        else:
+            self.peak_monitor_ignored = False
+        return active
 
     # ---- producer lifecycle ----------------------------------------------
     def start_capture(self):
@@ -699,7 +803,7 @@ class MicBridge:
             self.log('MIC_PRODUCER_MISSING path=%s' % argv[0])
             self.retry_after = time.monotonic() + 5.0
             return
-        # rev boundary 3: recheck the sleep lock immediately before spawn.
+        # FIX738-G boundary 3: recheck the sleep lock immediately before spawn.
         if self.sleep_lock_present():
             if not self.sleep_deferred_logged:
                 self.log('MIC_DEFER_SLEEP_LOCK')
@@ -823,7 +927,7 @@ class MicBridge:
     def _subscriber_eof(self):
         self.log('MIC_SUBSCRIBE_EOF fallback=reconnect')
         self._stop_subscriber_process()
-        # rev boundary 1: invalidate both source index and module identity.
+        # FIX738-G boundary 1: invalidate both source index and module identity.
         self.source_index = None
         self.source_valid = False
         self.source_query_status = 'unknown'
@@ -942,7 +1046,7 @@ class MicBridge:
         try:
             while not STOP:
                 now = time.monotonic()
-                # 0) rev boundary 1: bounded subscriber reconnect.
+                # 0) FIX738-G boundary 1: bounded subscriber reconnect.
                 if self.subscriber is None and now >= self.next_subscriber_retry:
                     if self.start_subscriber():
                         now = time.monotonic()
@@ -1045,55 +1149,39 @@ class MicBridge:
         return 0
 
 
-def _prescan_profile(argv):
-    for index, token in enumerate(argv):
-        if token == '--profile' and index + 1 < len(argv):
-            return argv[index + 1]
-        if token.startswith('--profile='):
-            return token.split('=', 1)[1]
-    return os.environ.get('BML_PROFILE')
-
-
 def main(argv=None):
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
-    profile_path = _prescan_profile(raw_argv)
-    if profile_path:
-        try:
-            from ..profile import load_profile
-        except ImportError:
-            from core.profile import load_profile
-        configure_from_profile(load_profile(profile_path))
-    else:
-        configure_from_env()
-    d = AUDIO_DEFAULTS
     ap = argparse.ArgumentParser()
-    ap.add_argument('--profile', default=profile_path)
-    ap.add_argument('--source-name', default=d['source_name'])
-    ap.add_argument('--source-desc', default=d['source_description'])
-    ap.add_argument('--fifo', default=d['fifo'])
-    ap.add_argument('--run-dir', default=d['run_dir'])
-    ap.add_argument('--producer', default=d['producer'])
-    ap.add_argument('--agm-lib', default=d['agm_lib'])
-    ap.add_argument('--pcm-shim', default=d['pcm_shim'])
-    ap.add_argument('--be-shim', default=d['be_shim'])
-    ap.add_argument('--card', type=int, default=d['card'])
-    ap.add_argument('--device', type=int, default=d['device'])
-    ap.add_argument('--rate', type=int, default=d['rate'])
-    ap.add_argument('--channels', type=int, default=d['channels'])
-    ap.add_argument('--control-card', default=d['control_card'])
-    ap.add_argument('--intf', default=d['intf'])
-    ap.add_argument('--dkv', default=d['dkv'])
-    ap.add_argument('--skv', default=d['skv'])
-    ap.add_argument('--backend-conf', default=d['backend_conf'])
-    ap.add_argument('--idle-stop', type=float, default=d['idle_stop'])
-    ap.add_argument('--fifo-wait', type=float, default=d['fifo_wait'])
+    ap.add_argument('--source-name', default='vivo_pad_mic')
+    ap.add_argument('--source-desc', default='vivo Pad6 Pro Microphones')
+    ap.add_argument('--fifo', default='/run/pw-agm-mic-bridge/mic.fifo')
+    ap.add_argument('--run-dir', default='/run/pw-agm-mic-bridge')
+    ap.add_argument('--producer', default='/opt/kde-agm/bin/agm_mic_stream')
+    ap.add_argument('--agm-lib', default='/opt/kde-agm/lib')
+    ap.add_argument('--pcm-shim',
+                    default='/opt/kde-agm/lib/libpcmopen_plugin.so')
+    ap.add_argument('--be-shim', default='/opt/kde-agm/lib/libagmbech2.so')
+    ap.add_argument('--card', type=int, default=100)
+    ap.add_argument('--device', type=int, default=101)
+    ap.add_argument('--rate', type=int, default=48000)
+    ap.add_argument('--channels', type=int, default=2)
+    ap.add_argument('--control-card', default='0')
+    ap.add_argument('--intf', default='CODEC_DMA-LPAIF_RXTX-TX-3')
+    ap.add_argument('--dkv', default='0xA3000001')
+    ap.add_argument('--skv', default='0xB1000001')
+    ap.add_argument('--backend-conf', default='/etc/backend_conf.xml')
+    ap.add_argument('--idle-stop', type=float, default=3.0)
+    ap.add_argument('--fifo-wait', type=float, default=5.0)
     ap.add_argument('--sleep-lock', action='append', default=None,
                     help='path whose existence blocks capture (repeatable)')
     ap.add_argument('--log', default=None)
     ap.add_argument('--status', default=None)
-    a = ap.parse_args(raw_argv)
+    a = ap.parse_args(argv)
     if not a.sleep_lock:
-        a.sleep_lock = list(d['sleep_lock'])
+        # FIX738-G boundary 3: the real Alpine lock path as seen from KDE
+        # chroot, while keeping the historical two paths for compatibility.
+        a.sleep_lock = ['/tmp/vivo-s2idle.lock',
+                        '/proc/1/root/tmp/vivo-s2idle.lock',
+                        '/proc/1/root/mnt/alpine/tmp/vivo-s2idle.lock']
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGINT, on_term)
     if hasattr(signal, 'SIGHUP'):

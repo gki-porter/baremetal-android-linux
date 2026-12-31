@@ -1,0 +1,34 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Offline prototype ABI. No live-device producer or entry adapter exists. */
+#define CTL_MAGIC 0
+#define CTL_BYTES 8
+#define CTL_FLAGS 16
+#define CTL_ENTRY 24
+#define CTL_DTB 32
+#define CTL_HEAD 40
+#define CTL_OPS 48
+#define CTL_DESCS 56
+#define CTL_MAIR 64
+#define CTL_TCR 72
+#define CTL_SCTLR_OFF 80
+#define CTL_ROOT 88
+#define CTL_CODE 96
+#define CTL_SELF 104
+#define CTL_SCRATCH 112
+#define CTL_ZERO 120
+#define CTL_KERNEL_BASE 128
+#define CTL_KERNEL_END 136
+#define CTL_DTB_BASE 144
+#define CTL_DTB_END 152
+#define CTL_INITRD_BASE 160
+#define CTL_INITRD_END 168
+#define CTL_VECTOR_PAGES 176
+#define CTL_SOURCE_COUNT 184
+#define CTL_RANGES_END 176
+#define CTL_DESCRIPTOR_LIST 192
+#define CTL_MAGIC_VALUE 0x3330304c54434e56
+#define CTL_REVIEW_FLAG 1
+#define CTL_MAX_OPS 32768
+#define CTL_MAX_DESCS 129
+#define CTL_MAX_SOURCES 16384
+#define CTL_MAX_VECTOR_PAGES 32

@@ -7,6 +7,7 @@ Every source file in this directory is licensed under **GNU GPL v2.0**
 
 | Directory | Purpose |
 |---|---|
+| `common/` | Shared custody, streaming and control-context sources used by both Stage C modules. Each module directory keeps a one-line same-directory include wrapper so the existing Kbuild and generator invocations continue to resolve headers and objects without changing the build layout. |
 | `stagec_joint/` | Stage C custody, payload streaming, alias scan, candidate page-table build/verify, and handoff entry module (`stagec_joint.ko`). Includes the reviewed ARM64 entry page as text assembly data. |
 | `ram16g_ro_ledger/` | Read-only physical-page ledger diagnostic (`ram16g_ro_ledger.ko`): collects Stock KGSL/IOMMU/mem_buf page intervals and emits the four-gate ledger report on `/proc/ram16g_ro_ledger`. |
 | `vhp/` | Clean-room movable-zone physical memory hotplug helper (`vhp.ko`). Adds an explicitly configured aligned physical range through the GPL-exported `add_memory()` path; no vendor binary or firmware interface is used. |

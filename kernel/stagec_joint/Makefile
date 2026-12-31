@@ -8,6 +8,7 @@ ifneq ($(KERNELRELEASE),)
 obj-m += stagec_joint.o
 stagec_joint-y := stagec_joint_main.o custody.o stream.o jt_entry_blob.o jt_install_stub.o
 ccflags-y += -I$(src)
+ccflags-y += -I$(src)/../common
 else
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD := $(shell pwd)
