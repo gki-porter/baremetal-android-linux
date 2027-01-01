@@ -267,15 +267,19 @@ class M3StorageInitTest(unittest.TestCase):
             self.guard_bytes = guard_bytes
 
         def read_text(self, path):
+            text = str(path).replace("\\", "/")
+            if text.endswith("/start"):
+                return str(self.manifest["partition_start_sector"])
+            if text.endswith("/size"):
+                return str(self.manifest["partition_size"] // 512)
+            if text.endswith("/uevent"):
+                return "DEVNAME=sda29\nPARTNAME=userdata\n"
+            if (text.startswith("/sys/") or text.startswith("/proc/")
+                    or text.startswith("/dev/")):
+                raise OSError(path)
             candidate = Path(path)
             if candidate.is_file():
                 return candidate.read_text(encoding="utf-8")
-            if path.endswith("/start"):
-                return str(self.manifest["partition_start_sector"])
-            if path.endswith("/size"):
-                return str(self.manifest["partition_size"] // 512)
-            if path.endswith("/uevent"):
-                return "DEVNAME=sda29\nPARTNAME=userdata\n"
             raise OSError(path)
 
         def run(self, argv, timeout=120):
@@ -371,6 +375,34 @@ class M3StorageInitTest(unittest.TestCase):
                     image_size=manifest["image_size"],
                     guard_bytes=storage.M3_GUARD_BYTES,
                     carrier=manifest["file"])
+
+    def test_mock_system_reads_only_mock_geometry_not_host_sysfs(self):
+        """Storage simulation must never consult host sysfs or partitions."""
+        manifest = {
+            "partition_start_sector": 123456,
+            "partition_size": 64 * 1024 ** 3,
+            "image_size": 16 * 1024 ** 3,
+            "inode": 7,
+            "extents": [],
+        }
+        system = self._System(manifest, b"", b"", 4096)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            host_like = Path(temp_dir) / "host-start"
+            host_like.write_text("999999\n", encoding="utf-8")
+            # Explicit mock sysfs paths always return fixture geometry even if
+            # a same-suffix path exists on the host filesystem.
+            self.assertEqual(
+                system.read_text("/sys/class/block/sda29/start"),
+                "123456")
+            self.assertEqual(
+                system.read_text("/sys/class/block/sda29/size"),
+                str((64 * 1024 ** 3) // 512))
+            self.assertIn("PARTNAME=userdata",
+                          system.read_text("/sys/class/block/sda29/uevent"))
+            with self.assertRaises(OSError):
+                system.read_text("/proc/partitions")
+            with self.assertRaises(OSError):
+                system.read_text("/dev/block/by-name/userdata")
 
 
 class ManifestIntegrationTest(unittest.TestCase):

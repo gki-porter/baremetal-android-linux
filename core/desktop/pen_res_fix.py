@@ -16,6 +16,17 @@ import sys
 from pathlib import Path
 
 try:
+    from core.diagnostics import exception_diagnostic, log_diagnostic
+except ImportError:
+    def exception_diagnostic(stage, op, exc=None, detail=None):
+        return {'stage': stage, 'op': op,
+                'exc_type': type(exc).__name__ if exc is not None else 'None',
+                'detail': '' if detail is None else str(detail)[:160]}
+
+    def log_diagnostic(stage, op, exc=None, detail=None, stream=None):
+        return exception_diagnostic(stage, op, exc, detail)
+
+try:
     import fcntl
 except ImportError:  # host unit tests inject a fake fcntl module
     fcntl = None
@@ -187,6 +198,8 @@ def _apply(root, dry_run):
         record['ok'] = False
         record['status'] = 'error'
         record['reason'] = type(exc).__name__
+        record['diagnostic'] = exception_diagnostic(
+            'pen_res_fix', 'apply', exc)
     finally:
         if fd is not None:
             try:
@@ -249,14 +262,16 @@ def main(argv=None):
             'schema': 1, 'tool': 'baremetal-pen-res-fix', 'name': TARGET_NAME,
             'ok': False, 'status': 'error', 'reason': type(exc).__name__,
             'changed': 0, 'axes': {}, 'errors': [],
+            'diagnostic': exception_diagnostic(
+                'pen_res_fix', 'main', exc),
         }
     try:
         sys.stdout.write('BML_PEN_RES_FIX ' +
                          json.dumps(record, sort_keys=True, ensure_ascii=False) +
                          '\n')
         sys.stdout.flush()
-    except Exception:  # noqa: BLE001 - never fail the boot chain
-        pass
+    except Exception as exc:  # noqa: BLE001 - never fail the boot chain
+        log_diagnostic('pen_res_fix', 'stdout_flush', exc)
     return 0
 
 

@@ -23,6 +23,14 @@ import time
 from pathlib import Path
 
 try:
+    from core.diagnostics import exception_diagnostic
+except ImportError:
+    def exception_diagnostic(stage, op, exc=None, detail=None):
+        return {'stage': stage, 'op': op,
+                'exc_type': type(exc).__name__ if exc is not None else 'None',
+                'detail': '' if detail is None else str(detail)[:160]}
+
+try:
     import fcntl
 except ImportError:  # host unit tests inject a fake fcntl module
     fcntl = None
@@ -605,6 +613,9 @@ def _pen(root):
             record['axes'][label] = _read_absinfo(node, axis)
         except Exception as exc:  # noqa: BLE001 - telemetry is fail-soft
             record['axes'][label] = {'error': type(exc).__name__}
+            record.setdefault('diagnostics', []).append(
+                exception_diagnostic('health_check', 'read_absinfo:' + label,
+                                     exc))
             errors.append(label + ':' + type(exc).__name__)
     record['status'] = 'ok' if not errors else 'error'
     if errors:
@@ -862,7 +873,9 @@ def main(argv=None):
     except Exception as exc:  # noqa: BLE001 - telemetry is fail-soft
         snapshot = {'schema': 1, 'tool': 'baremetal-health-check',
                     'read_only': True, 'root': str(root),
-                    'error': type(exc).__name__}
+                    'error': type(exc).__name__,
+                    'diagnostics': [exception_diagnostic(
+                        'health_check', 'collect', exc)]}
     if as_json:
         sys.stdout.write(json.dumps(snapshot, sort_keys=True,
                                     ensure_ascii=False) + '\n')

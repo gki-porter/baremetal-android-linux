@@ -213,14 +213,50 @@ static int setup_abs(int fd, uint16_t code, int32_t minv, int32_t maxv, int32_t 
     return 0;
 }
 
-static void emit(int fd, uint16_t type, uint16_t code, int32_t val) {
+static int write_all(int fd, const void *buf, long len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    long done = 0;
+    int retries = 0;
+    while (done < len) {
+        long n = sys_write(fd, p + done, len - done);
+        if (n < 0) {
+            if (n == -4 && retries < 16) {
+                retries++;
+                continue;
+            }
+            return (int)n;
+        }
+        if (n == 0) return -5;
+        done += n;
+        retries = 0;
+    }
+    return 0;
+}
+
+static int emit_error_budget = 8;
+
+static int emit(int fd, uint16_t type, uint16_t code, int32_t val) {
     struct input_event ev;
     ev.tv_sec = 0;
     ev.tv_usec = 0;
     ev.type = type;
     ev.code = code;
     ev.value = val;
-    sys_write(fd, &ev, sizeof(ev));
+    int rc = write_all(fd, &ev, sizeof(ev));
+    if (rc < 0) {
+        if (emit_error_budget > 0) {
+            emit_error_budget--;
+            log_str("NVT_DIFF_UINPUT_ERR uinput_write type=");
+            log_int(type);
+            log_str(" code=");
+            log_int(code);
+            log_str(" rc=");
+            log_int(rc);
+            log_str("\n");
+        }
+        return -1;
+    }
+    return 0;
 }
 
 static char raw_buf[49152];
@@ -357,10 +393,14 @@ void _start(void) {
             int now_active = active ? (max_v >= THRESH_UP) : (max_v >= THRESH_DOWN);
             if (now_active) {
                 int64_t sum_w = 0, sum_r = 0, sum_c = 0;
-                int r0 = mr - 2; if (r0 < 0) r0 = 0;
-                int r1 = mr + 2; if (r1 >= ROWS) r1 = ROWS - 1;
-                int c0 = mc - 2; if (c0 < 0) c0 = 0;
-                int c1 = mc + 2; if (c1 >= COLS) c1 = COLS - 1;
+                int r0 = mr - 2;
+                if (r0 < 0) r0 = 0;
+                int r1 = mr + 2;
+                if (r1 >= ROWS) r1 = ROWS - 1;
+                int c0 = mc - 2;
+                if (c0 < 0) c0 = 0;
+                int c1 = mc + 2;
+                if (c1 >= COLS) c1 = COLS - 1;
                 for (int r = r0; r <= r1; r++) {
                     for (int c = c0; c <= c1; c++) {
                         int v = grid[r][c];

@@ -16,6 +16,20 @@ import stat
 import subprocess
 import time
 
+try:
+    from core.diagnostics import exception_diagnostic, record_diagnostic
+except ImportError:  # pragma: no cover - packaged layout fallback
+    def exception_diagnostic(stage, op, exc=None, detail=None):
+        return {'stage': str(stage), 'op': str(op),
+                'exc_type': type(exc).__name__ if exc is not None else 'None',
+                'detail': '' if detail is None else str(detail)[:160]}
+
+    def record_diagnostic(sink, stage, op, exc=None, detail=None):
+        entry = exception_diagnostic(stage, op, exc, detail)
+        if isinstance(sink, list):
+            sink.append(entry)
+        return entry
+
 REASONS = {'session_complete', 'debug_cutoff', 'local_return_request',
            'power_long_press', 'telemetry_missing', 'battery_threshold',
            'thermal_telemetry_missing', 'thermal_zone_critical', 'stage2_failure'}
@@ -224,6 +238,20 @@ class SafetyReturn(ValueError):
         super().__init__(reason)
 
 
+
+def _diagnose(window, stage, op, exc, detail=None):
+    entry = exception_diagnostic(stage, op, exc, detail=detail)
+    try:
+        sink = getattr(window, 'diagnostics', None)
+        if not isinstance(sink, list):
+            sink = []
+            setattr(window, 'diagnostics', sink)
+        sink.append(entry)
+    except (AttributeError, TypeError):
+        pass
+    return entry
+
+
 def check(ok, code):
     if not ok:
         raise ValueError(code)
@@ -368,7 +396,8 @@ def persist_return_failure(window, reason, exc):
     """
     try:
         now = round(float(window.ops.clock()), 3)
-    except Exception:  # noqa: BLE001 - evidence only
+    except Exception as exc:  # noqa: BLE001 - evidence only
+        _diagnose(window, 'handoff', 'persist_return_failure_clock', exc)
         now = None
     record = {'schema': 1, 'stage': 'original_helper',
               'reason': str(reason)[:64], 'up': now,
@@ -765,10 +794,12 @@ def release_return_mounts(window, *, mounts_reader=None, umount=None,
     mounts_reader = mounts_reader or _all_mountpoints
     umount = umount or _umount_soft
     dm_remove = dm_remove or _dm_remove
-    result = {'ok': True, 'unmounted': [], 'failed': []}
+    result = {'ok': True, 'unmounted': [], 'failed': [], 'diagnostics': []}
     try:
         points = list(mounts_reader())
-    except BaseException:
+    except BaseException as exc:
+        record_diagnostic(result['diagnostics'], 'handoff',
+                          'release_return_mounts.read', exc)
         points = []
     prefix = (Path(window.kde)/'root').as_posix().rstrip('/') + '/'
     subtree = sorted({point for point in points
@@ -791,7 +822,9 @@ def release_return_mounts(window, *, mounts_reader=None, umount=None,
     # rev: lazy umount (or a replaced mount) is not proof of release.
     try:
         remaining = set(mounts_reader())
-    except BaseException:
+    except BaseException as exc:
+        record_diagnostic(result['diagnostics'], 'handoff',
+                          'release_return_mounts.readback', exc)
         remaining = set(attempted)
     still_mounted = [point for point in attempted if point in remaining]
     if still_mounted:
@@ -825,6 +858,508 @@ def release_return_mounts(window, *, mounts_reader=None, umount=None,
     return result
 
 
+class _TeardownRun:
+    def __init__(self, window, reason, *, journal_factory=Journal,
+                 stopper=stop_owned, zram=None):
+        self.w = window
+        self.ops = window.ops
+        self.reason = reason
+        self.journal_factory = journal_factory
+        self.stopper = stopper
+        self.zram_override = zram
+        self.failures = []
+        self.handoff = {'intent': None, 'progress': None, 'final': None}
+        self.proof = {}
+        self.j = None
+        self.reason_record = None
+        self.detached = None
+        self.services_stopped = False
+        self.services_quiesced = False
+        self.nm_synced = False
+        self.owned_processes_remaining = None
+        self.zram_status = None
+        self.zram_clean = True
+        self.local_normal = False
+
+    def _prepare(self):
+        w, ops = self.w, self.ops
+        w.return_switch_ready = False
+        check(self.reason in REASONS, 'return_reason')
+        check(not w.return_started, 'return_already_attempted')
+        w.return_started = True
+        w.return_finished = False
+        ops.guard = None
+        check(ops.boot() == w.boot_pin, 'return_boot_changed')
+        self.j = self.journal_factory(w)
+        self.reason_record = persist_return_reason(w, self.reason)
+        self.emit('return_reason', 'persisted',
+                  evidence=self.reason_record['written'])
+
+    def emit(self, phase, state, **summary):
+        summary.setdefault('reason', self.reason)
+        summary.setdefault('safety',
+                           self.reason_record['record']['safety'])
+        try:
+            self.j.emit(phase, state, **summary)
+        except BaseException as exc:
+            _diagnose(self.w, 'teardown', 'journal_emit:' + str(phase), exc)
+            self.failures.append({
+                'phase': phase, 'state': state,
+                'error': error_summary(exc).get('error',
+                                                type(exc).__name__)})
+
+    def step(self, phase, action, *, critical=False):
+        self.emit(phase, 'begin')
+        try:
+            value = action()
+        except BaseException as exc:
+            summary = error_summary(exc, getattr(self.ops, 'last_cmd_fail',
+                                                None))
+            try:
+                summary['holders'] = holder_summary(self.w.kde)
+            except BaseException as holder_exc:
+                _diagnose(self.w, 'teardown', 'holder_summary:' + str(phase),
+                          holder_exc)
+            self.emit(phase, 'failed', **summary)
+            self.failures.append(dict(phase=phase, **summary))
+            if critical:
+                raise
+            return None
+        self.emit(phase, 'ok')
+        return value
+
+    def _release_touch_and_bt(self):
+        touch_status = self.step(
+            'touch_release', lambda: release_owned_touch(self.w))
+        if isinstance(touch_status, dict) and not touch_status.get(
+                'ok', False):
+            self.emit('touch_release', 'explicit_ungrab_failed',
+                      **touch_status)
+        status = vars(self.w).get('safety_status')
+        if isinstance(status, dict):
+            self.emit('thermal_safety', 'observed',
+                      verdict=compact_safety_verdict(status))
+        bt = self.step('bt_gate_stop', lambda: stop_bt_gate(self.w))
+        if isinstance(bt, dict) and not bt.get('ok'):
+            self.emit('bt_gate_stop', 'incomplete',
+                      reason=bt.get('reason', 'unknown'))
+
+    def _stop_services(self):
+        w, ops = self.w, self.ops
+        nm_synced = False
+        services_stopped = False
+        persist = getattr(w, 'nm_persist', None)
+        if persist is not None and getattr(persist, 'prepared', False):
+            from nm_persist_fix import sync_window
+            nm_status = self.step(
+                'nm_persist_sync', lambda: sync_window(w, self.j, self.stopper))
+            if isinstance(nm_status, dict):
+                self.emit('nm_persist_summary', 'observed', **nm_status)
+                nm_synced = nm_status.get('status') in ('ok', 'already_synced')
+                if not nm_synced:
+                    self.emit('nm_persist_summary', 'failed',
+                              reason=nm_status.get('status', 'unknown'))
+        else:
+            nm_synced = True
+        try:
+            remaining_now = ops.processes(w.kde)
+        except BaseException as exc:
+            _diagnose(w, 'teardown', 'services.processes', exc)
+            remaining_now = {'unknown': True}
+        self.owned_processes_remaining = (
+            len(remaining_now) if isinstance(remaining_now, dict) else None)
+        need_stop = ((not nm_synced) or bool(remaining_now)
+                     or persist is None
+                     or not getattr(persist, 'prepared', False))
+        if need_stop:
+            self.step('services_stop',
+                      lambda: (self.stopper(w, self.j), True)[1])
+        try:
+            after_stop = ops.processes(w.kde)
+        except BaseException as exc:
+            _diagnose(w, 'teardown', 'services.processes_after', exc)
+            after_stop = {'unknown': True}
+        self.owned_processes_remaining = (
+            len(after_stop) if isinstance(after_stop, dict) else None)
+        services_stopped = (
+            not after_stop
+            and not any(f.get('phase') == 'services_stop'
+                        for f in self.failures))
+        self.services_quiesced = bool(
+            nm_synced and services_stopped and not after_stop)
+        self.nm_synced = nm_synced
+        self.services_stopped = services_stopped
+        self.emit('services_summary', 'observed',
+                  nm_synced=bool(nm_synced),
+                  services_stopped=bool(services_stopped),
+                  owned_processes_remaining=self.owned_processes_remaining)
+
+    def _handle_zram(self):
+        w = self.w
+        zram_helper = (self.zram_override if self.zram_override is not None
+                       else getattr(w, 'zram', None))
+        self.zram_status = {'ok': True, 'owned': False, 'active': False,
+                            'reset': False, 'status': 'not_configured'}
+        self.zram_clean = True
+        if zram_helper is None:
+            return
+        self.zram_status = self.step(
+            'zram_teardown',
+            lambda: zram_helper.teardown_zram(budget=ZRAM_TEARDOWN_BUDGET))
+        self.zram_clean = zram_state_clean(self.zram_status)
+        if self.zram_clean:
+            self.emit('zram_teardown', 'ok',
+                      **compact_zram_result(self.zram_status))
+        elif isinstance(self.zram_status, dict):
+            self.emit('zram_teardown', 'not_clean',
+                      **compact_zram_result(self.zram_status))
+            self.failures.append(
+                dict(phase='zram_teardown', state='not_clean',
+                     **compact_zram_result(self.zram_status)))
+
+    def _unmount_data_path(self, data_path):
+        if data_path in self.ops.mounts():
+            self.ops.command(['umount', data_path])
+            self.emit('m3_data_umount', 'ok', path=data_path)
+        return True
+
+    def _unmount_data_binds(self):
+        for data_path in (str(self.w.kde/'root/data'),
+                          str(self.w.holding/'data'), M3_DATA_MOUNT):
+            self.step('m3_data_umount',
+                      lambda data_path=data_path:
+                      self._unmount_data_path(data_path))
+
+    def _unmount_child(self, target, identity, sub, sub_id):
+        def unmount_child():
+            check(self.ops.mounts().get(str(target)) == identity,
+                  'owned_mount_changed')
+            owned_ids = {str(p): mid for p, mid in self.w.owned}
+            if sub in owned_ids and owned_ids.get(sub) != sub_id:
+                raise ValueError('submount_changed')
+            check(self.ops.mounts().get(sub) == sub_id, 'submount_changed')
+            self.ops.command(['umount', sub])
+            check(sub not in self.ops.mounts(), 'unmount_readback')
+        self.step('submount_' + str(int(sub_id)), unmount_child,
+                  critical=True)
+
+    def _unmount_owned_target(self, target, identity):
+        def unmount_target():
+            check(self.ops.mounts().get(str(target)) == identity,
+                  'owned_mount_changed')
+            self.ops.command(['umount', str(target)])
+            check(str(target) not in self.ops.mounts(), 'unmount_readback')
+        self.step('mount_' + str(int(identity)), unmount_target,
+                  critical=True)
+
+    def _unmount_owned_mounts(self):
+        w, ops = self.w, self.ops
+        try:
+            table = ops.mounts()
+        except BaseException as exc:
+            _diagnose(w, 'teardown', 'mounts.table', exc)
+            table = {}
+        for target, identity in reversed(w.owned):
+            if table.get(str(target)) != identity:
+                self.step(
+                    'mount_' + str(int(identity)),
+                    lambda: (_ for _ in ()).throw(
+                        ValueError('owned_mount_changed')),
+                    critical=True)
+                continue
+            prefix = str(target).rstrip(os.sep) + os.sep
+            try:
+                current = ops.mounts()
+            except BaseException as exc:
+                _diagnose(w, 'teardown', 'mounts.children', exc)
+                current = {}
+            children = sorted(((p, mid) for p, mid in current.items()
+                               if p.startswith(prefix)),
+                              key=lambda r: r[0].count(os.sep), reverse=True)
+            self.emit('mount_children', 'observed',
+                      child_count=len(children), mount_id=int(identity))
+            for sub, sub_id in children:
+                self._unmount_child(target, identity, sub, sub_id)
+            self._unmount_owned_target(target, identity)
+            try:
+                if target == w.kde and str(target) not in ops.mounts():
+                    w.overlay_active = False
+            except BaseException as exc:
+                _diagnose(w, 'teardown', 'overlay_active_update', exc)
+
+    def _detach_loop_and_restore_home(self):
+        w = self.w
+        if w.loop:
+            def detach_loop():
+                self.ops.prove_loop(w.loop, w.erofs)
+                self.ops.command(['losetup', '-d', w.loop])
+                check(self.ops.loop_gone(w.loop), 'loop_still_attached')
+            self.step('loop_detach', detach_loop, critical=True)
+            try:
+                self.detached = (w.loop
+                                 if self.ops.loop_gone(w.loop) else None)
+            except BaseException as exc:
+                _diagnose(w, 'teardown', 'loop_gone_check', exc)
+                self.detached = None
+        if w.home_held:
+            self.step('home_restore', lambda: w.move_home(False))
+
+    def _release_mounts_and_guard(self):
+        w = self.w
+        released = self.step(
+            'return_mount_release', lambda: release_return_mounts(w))
+        if isinstance(released, dict):
+            self.emit('return_mount_release', 'observed', **released)
+        guard = getattr(w, 'udevd_guard', None)
+        if callable(guard):
+            udevd_state = self.step('udevd_quiesce', guard)
+            if isinstance(udevd_state, dict) and not udevd_state.get('ok'):
+                self.emit('udevd_quiesce', 'incomplete',
+                          status=udevd_state.get('status'),
+                          pids=udevd_state.get('pids', []),
+                          remaining=udevd_state.get('remaining', []))
+
+    def _prepare_handoff(self):
+        w = self.w
+        manual_return = bool(getattr(getattr(self.ops, 'timers', None),
+                                     'manual_return', False))
+        verified_local_request = bool(
+            getattr(w, 'return_request_verified', False))
+        self.local_normal = bool(
+            manual_return and self.reason == 'local_return_request'
+            and verified_local_request)
+        if not self.local_normal:
+            return
+        try:
+            write_handoff_receipt(w, 'return-intent.json', {
+                'schema': 1, 'attempt': w.marker, 'boot_sha16': w.boot_pin,
+                'reason': self.reason, 'phase': 'return_requested',
+                'verified_local_request': True, 'same_boot': True,
+                'same_attempt': True, 'manual_return': True})
+            self.handoff['intent'] = 'ok'
+        except (OSError, ValueError) as exc:
+            self.handoff['intent'] = error_summary(exc).get(
+                'error', type(exc).__name__)
+        self.emit('handoff_intent',
+                  'ok' if self.handoff['intent'] == 'ok' else 'failed',
+                  status=self.handoff['intent'])
+
+    def _run_final_proofs(self):
+        def final_proofs():
+            w, ops = self.w, self.ops
+            table_now = ops.mounts()
+            home_ok = table_now.get(str(w.kde/'root')) == w.home_id
+            owned_gone = all(str(p) not in table_now for p, _ in w.owned)
+            self.proof.update(
+                services_stopped=bool(self.services_quiesced),
+                owned_mounts_gone=bool(owned_gone),
+                loop_detached=bool(self.detached is not None),
+                original_home_restored=bool(home_ok),
+                zram_clean=bool(self.zram_clean))
+            check(home_ok, 'original_home_not_restored')
+            check(owned_gone, 'owned_mount_remains')
+            ops.persistent(w.receipt_path.parent)
+            check(ops.boot() == w.boot_pin, 'receipt_boot_changed')
+            check(0 <= ops.clock() < receipt_uptime_limit(ops),
+                  'receipt_uptime')
+        self.step('final_proofs', final_proofs, critical=True)
+
+    def _pre_helper_receipt(self):
+        w, ops = self.w, self.ops
+        now = ops.clock()
+        ops.receipt(w.receipt_path, dict(
+            schema=1, phase='pre_original_safe_return',
+            attempt=w.marker, boot_sha16=w.boot_pin,
+            uptime_monotonic=now, reason=self.reason,
+            detached_loop_device=self.detached,
+            pre_return_verification=dict(
+                services_stopped=self.services_quiesced,
+                owned_mounts_gone=all(
+                    str(p) not in ops.mounts() for p, _ in w.owned),
+                loop_detached=self.detached is not None,
+                original_home_restored=not w.home_held,
+                persistent_ext4=True, same_boot=True,
+                zram_clean=self.zram_clean),
+            zram=compact_zram_result(self.zram_status),
+            clean=bool(self.services_quiesced and self.zram_clean),
+            m3_cleanup_rc=None, dm_cleanup_rc=None,
+            live_test_passed=False))
+
+    def _write_handoff_progress(self):
+        if not self.local_normal:
+            return
+        w = self.w
+        try:
+            write_handoff_receipt(w, 'return-progress.json', {
+                'schema': 1, 'attempt': w.marker, 'boot_sha16': w.boot_pin,
+                'reason': self.reason,
+                'phase': 'pre_original_safe_return',
+                'verified_local_request': True,
+                'services_stopped': bool(self.services_quiesced),
+                'owned_mounts_gone': bool(
+                    self.proof.get('owned_mounts_gone')),
+                'loop_detached': bool(self.detached is not None),
+                'original_home_restored': bool(
+                    self.proof.get('original_home_restored')),
+                'zram_clean': bool(self.zram_clean),
+                'm3_cleanup_rc': None, 'dm_cleanup_rc': None})
+            self.handoff['progress'] = 'ok'
+        except (OSError, ValueError) as exc:
+            self.handoff['progress'] = error_summary(exc).get(
+                'error', type(exc).__name__)
+        self.emit('handoff_progress',
+                  'ok' if self.handoff['progress'] == 'ok' else 'failed',
+                  status=self.handoff['progress'])
+
+    def _final_mount_table(self):
+        try:
+            return self.ops.mounts()
+        except BaseException as exc:
+            _diagnose(self.w, 'teardown', 'final_receipt.mounts', exc)
+            return {}
+
+    def _final_cleanup_codes(self):
+        try:
+            return parse_helper_cleanup_log(self.w)
+        except BaseException as exc:
+            _diagnose(self.w, 'teardown', 'final_receipt.cleanup_codes', exc)
+            return {'m3_cleanup_rc': None, 'dm_cleanup_rc': None}
+
+    def _dm_present(self):
+        dm_present = os.path.lexists(M3_DATA_DEVICE)
+        try:
+            for node in Path('/sys/block').glob('dm-*/dm/name'):
+                try:
+                    if node.read_text(encoding='ascii').strip() == 'm3_data_rw':
+                        return True
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return dm_present
+
+    def _loop_detached_now(self):
+        loop_detached_now = bool(self.detached is not None)
+        if self.w.loop:
+            try:
+                loop_detached_now = bool(
+                    self.ops.loop_gone(self.w.loop))
+            except BaseException as exc:
+                _diagnose(self.w, 'teardown',
+                          'final_receipt.loop_gone', exc)
+                loop_detached_now = False
+        return loop_detached_now
+
+    def _same_boot_now(self):
+        try:
+            return bool(self.ops.boot() == self.w.boot_pin)
+        except BaseException as exc:
+            _diagnose(self.w, 'teardown', 'final_receipt.boot', exc)
+            return False
+
+    def _write_final_receipt(self, exc=None, helper_rc=None,
+                             helper_exited=False):
+        if not self.local_normal:
+            return None
+        w, codes = self.w, self._final_cleanup_codes()
+        table_now = self._final_mount_table()
+        owned_gone = all(str(p) not in table_now for p, _ in w.owned)
+        home_restored = (table_now.get(str(w.kde/'root')) == w.home_id)
+        home_unmounted = str(w.kde/'root') not in table_now
+        m3_unmounted = all(path not in table_now
+                           for path in M3_MOUNT_CANDIDATES)
+        cleanup_ok = (type(codes.get('m3_cleanup_rc')) is int
+                      and codes.get('m3_cleanup_rc') == 0
+                      and type(codes.get('dm_cleanup_rc')) is int
+                      and codes.get('dm_cleanup_rc') == 0)
+        record = {
+            'schema': 1, 'attempt': w.marker, 'boot_sha16': w.boot_pin,
+            'reason': self.reason,
+            'phase': ('original_helper_exited' if helper_exited
+                      else 'original_helper_state_uncertain'),
+            'verified_local_request': True,
+            'same_boot': self._same_boot_now(),
+            'same_attempt': True, 'helper_exited': bool(helper_exited),
+            'helper_rc': helper_rc,
+            'services_stopped': bool(self.services_quiesced),
+            'owned_mounts_gone': bool(owned_gone),
+            'loop_detached': bool(self._loop_detached_now()),
+            'original_home_restored': bool(
+                self.proof.get('original_home_restored', home_restored)),
+            'home_unmounted': bool(home_unmounted),
+            'm3_unmounted': bool(m3_unmounted),
+            'owned_dm_gone': bool(not self._dm_present()),
+            'cleanup_codes_verified': bool(cleanup_ok),
+            'zram_clean': bool(self.zram_clean),
+            'm3_cleanup_rc': codes.get('m3_cleanup_rc'),
+            'dm_cleanup_rc': codes.get('dm_cleanup_rc'),
+            'detached_loop': self.detached,
+            'owned_mount_targets': handoff_mount_targets(w),
+            'error': (None if exc is None else
+                      error_summary(exc).get('error', type(exc).__name__)),
+        }
+        try:
+            write_handoff_receipt(w, 'return-final.json', record)
+            return 'ok'
+        except (OSError, ValueError) as exc2:
+            return error_summary(exc2).get('error', type(exc2).__name__)
+
+    def _invoke_helper(self):
+        w, ops = self.w, self.ops
+        self.emit('original_helper', 'begin')
+        try:
+            result = ops.helper(w)
+        except BaseException as exc:
+            w.return_finished = True
+            try:
+                persist_return_failure(w, self.reason, exc)
+            except BaseException as persist_exc:
+                _diagnose(w, 'teardown', 'persist_return_failure',
+                          persist_exc)
+            helper_rc = None
+            helper_exited = False
+            cmd_fail = getattr(ops, 'last_cmd_fail', None)
+            if isinstance(cmd_fail, dict) and type(cmd_fail.get('rc')) is int:
+                helper_rc = cmd_fail.get('rc')
+                helper_exited = True
+            try:
+                ops.persistent(w.receipt_path.parent)
+                self.emit('original_helper', 'failed',
+                          **error_summary(exc, cmd_fail))
+            except (OSError, ValueError, subprocess.SubprocessError) as emit_exc:
+                _diagnose(w, 'teardown', 'original_helper_emit', emit_exc)
+            self.handoff['final'] = self._write_final_receipt(
+                exc, helper_rc, helper_exited)
+            self.emit('handoff_final',
+                      'ok' if self.handoff['final'] == 'ok' else 'failed',
+                      status=self.handoff['final'])
+            raise ValueError('original_helper_failed') from None
+        w.return_finished = True
+        self.handoff['final'] = self._write_final_receipt(None, 0, True)
+        self.emit('original_helper', 'ok',
+                  teardown_failures=len(self.failures))
+        return result
+
+    def execute(self):
+        self._prepare()
+        self._release_touch_and_bt()
+        self._stop_services()
+        self._handle_zram()
+        self._unmount_data_binds()
+        if self.w.overlay_active and not self.w.home_held:
+            self.step('home_hold', lambda: self.w.move_home(True),
+                      critical=True)
+        self._unmount_owned_mounts()
+        self._detach_loop_and_restore_home()
+        self._release_mounts_and_guard()
+        self._prepare_handoff()
+        self._run_final_proofs()
+        self.step('pre_helper_receipt', self._pre_helper_receipt,
+                  critical=True)
+        self._write_handoff_progress()
+        return self._invoke_helper()
+
+
 def teardown(window, reason, *, journal_factory=Journal, stopper=stop_owned, zram=None):
     """Best-effort destructive cleanup, then ALWAYS attempt the original helper.
 
@@ -834,371 +1369,9 @@ def teardown(window, reason, *, journal_factory=Journal, stopper=stop_owned, zra
     reached in a final guarded block. Receipt/mount identity mismatches are
     recorded and skipped rather than silently unmounting a changed mount.
     """
-    w, ops = window, window.ops
-    w.return_switch_ready = False
-    check(reason in REASONS, 'return_reason')
-    check(not w.return_started, 'return_already_attempted')
-    w.return_started = True
-    w.return_finished = False
-    ops.guard = None
-    # Boot identity is the one preflight that makes the helper unsafe.
-    check(ops.boot() == w.boot_pin, 'return_boot_changed')
-    j = journal_factory(w)  # Must prove persistent diagnostics before UI shutdown.
-    failures = []
-    # rev: persist the exact reason first; every journal step then carries it.
-    reason_record = persist_return_reason(w, reason)
-
-    def emit(phase, state, **summary):
-        summary.setdefault('reason', reason)
-        summary.setdefault('safety', reason_record['record']['safety'])
-        try:
-            j.emit(phase, state, **summary)
-        except BaseException as exc:
-            failures.append({'phase': phase, 'state': state,
-                             'error': error_summary(exc).get('error', type(exc).__name__)})
-
-    emit('return_reason', 'persisted', evidence=reason_record['written'])
-
-    def step(phase, action, *, critical=False):
-        emit(phase, 'begin')
-        try:
-            value = action()
-        except BaseException as exc:
-            summary = error_summary(exc, getattr(ops, 'last_cmd_fail', None))
-            try:
-                summary['holders'] = holder_summary(w.kde)
-            except BaseException:
-                pass
-            emit(phase, 'failed', **summary)
-            failures.append(dict(phase=phase, **summary))
-            if critical:
-                raise
-            return None
-        emit(phase, 'ok')
-        return value
-
-    touch_status = step('touch_release', lambda: release_owned_touch(w))
-    if isinstance(touch_status, dict) and not touch_status.get('ok', False):
-        emit('touch_release', 'explicit_ungrab_failed', **touch_status)
-    status = vars(w).get('safety_status')
-    if isinstance(status, dict):
-        emit('thermal_safety', 'observed', verdict=compact_safety_verdict(status))
-
-    bt = step('bt_gate_stop', lambda: stop_bt_gate(w))
-    if isinstance(bt, dict) and not bt.get('ok'):
-        emit('bt_gate_stop', 'incomplete', reason=bt.get('reason', 'unknown'))
-
-    # rev: track NM persistence, process stop and residual owners
-    # independently; NM sync success alone never proves KDE is quiesced.
-    nm_synced = False
-    services_stopped = False
-    owned_processes_remaining = None
-    persist = getattr(w, 'nm_persist', None)
-    if persist is not None and getattr(persist, 'prepared', False):
-        from nm_persist_fix import sync_window
-        nm_status = step('nm_persist_sync', lambda: sync_window(w, j, stopper))
-        if isinstance(nm_status, dict):
-            emit('nm_persist_summary', 'observed', **nm_status)
-            nm_synced = nm_status.get('status') in ('ok', 'already_synced')
-            if not nm_synced:
-                emit('nm_persist_summary', 'failed', reason=nm_status.get('status', 'unknown'))
-    else:
-        nm_synced = True
-    try:
-        remaining_now = ops.processes(w.kde)
-    except BaseException:
-        remaining_now = {'unknown': True}
-    owned_processes_remaining = len(remaining_now) if isinstance(remaining_now, dict) else None
-    need_stop = (not nm_synced) or bool(remaining_now) or persist is None or not getattr(persist, 'prepared', False)
-    if need_stop:
-        step('services_stop', lambda: (stopper(w, j), True)[1])
-    try:
-        after_stop = ops.processes(w.kde)
-    except BaseException:
-        after_stop = {'unknown': True}
-    owned_processes_remaining = len(after_stop) if isinstance(after_stop, dict) else None
-    services_stopped = (not after_stop and
-                        not any(f.get('phase') == 'services_stop' for f in failures))
-    services_quiesced = bool(nm_synced and services_stopped and not after_stop)
-    emit('services_summary', 'observed', nm_synced=bool(nm_synced),
-         services_stopped=bool(services_stopped),
-         owned_processes_remaining=owned_processes_remaining)
-
-    # rev: release only this boot/device's zram before the home bind moves.
-    # Failure retains ownership and marks the receipt not-clean, but cleanup
-    # below (unmounts + original helper) always continues.
-    zram_helper = zram if zram is not None else getattr(w, 'zram', None)
-    zram_status, zram_clean = {'ok': True, 'owned': False, 'active': False,
-                               'reset': False, 'status': 'not_configured'}, True
-    if zram_helper is not None:
-        zram_status = step('zram_teardown', lambda: zram_helper.teardown_zram(
-            budget=ZRAM_TEARDOWN_BUDGET))
-        zram_clean = zram_state_clean(zram_status)
-        if zram_clean:
-            emit('zram_teardown', 'ok', **compact_zram_result(zram_status))
-        elif isinstance(zram_status, dict):
-            emit('zram_teardown', 'not_clean', **compact_zram_result(zram_status))
-            failures.append(dict(phase='zram_teardown', state='not_clean',
-                                 **compact_zram_result(zram_status)))
-
-    # rev: release the optional persistent-data bind before the home moves.
-    # Missing mounts are a no-op; a failure is journaled and never blocks return.
-    for data_path in (str(w.kde/'root/data'), str(w.holding/'data'),
-                      M3_DATA_MOUNT):
-        def unmount_data(data_path=data_path):
-            if data_path in ops.mounts():
-                ops.command(['umount', data_path])
-                emit('m3_data_umount', 'ok', path=data_path)
-            return True
-        step('m3_data_umount', unmount_data)
-
-    if w.overlay_active and not w.home_held:
-        step('home_hold', lambda: w.move_home(True), critical=True)
-
-    # Attempt every owned mount deepest-first; one EBUSY/readback failure must
-    # not prevent the remaining unmounts or the helper.
-    try:
-        table = ops.mounts()
-    except BaseException:
-        table = {}
-    for target, identity in reversed(w.owned):
-        if table.get(str(target)) != identity:
-            step('mount_' + str(int(identity)), lambda: (_ for _ in ()).throw(
-                ValueError('owned_mount_changed')), critical=True)
-            continue
-        prefix = str(target).rstrip(os.sep) + os.sep
-        try:
-            current = ops.mounts()
-        except BaseException:
-            current = {}
-        children = sorted(((p, mid) for p, mid in current.items()
-                           if p.startswith(prefix)), key=lambda r: r[0].count(os.sep), reverse=True)
-        emit('mount_children', 'observed', child_count=len(children), mount_id=int(identity))
-        for sub, sub_id in children:
-            def unmount_child(sub=sub, sub_id=sub_id):
-                check(ops.mounts().get(str(target)) == identity, 'owned_mount_changed')
-                owned_ids = {str(p): mid for p, mid in w.owned}
-                # Descendants of an owned target are part of its private tree;
-                # an explicitly owned child with a changed identity is refused.
-                if sub in owned_ids and owned_ids.get(sub) != sub_id:
-                    raise ValueError('submount_changed')
-                check(ops.mounts().get(sub) == sub_id, 'submount_changed')
-                ops.command(['umount', sub])
-                check(sub not in ops.mounts(), 'unmount_readback')
-            step('submount_' + str(int(sub_id)), unmount_child, critical=True)
-
-        def unmount_target(target=target, identity=identity):
-            check(ops.mounts().get(str(target)) == identity, 'owned_mount_changed')
-            ops.command(['umount', str(target)])
-            check(str(target) not in ops.mounts(), 'unmount_readback')
-        step('mount_' + str(int(identity)), unmount_target, critical=True)
-        try:
-            if target == w.kde and str(target) not in ops.mounts():
-                w.overlay_active = False
-        except BaseException:
-            pass
-
-    detached = None
-    if w.loop:
-        def detach_loop():
-            ops.prove_loop(w.loop, w.erofs)
-            ops.command(['losetup', '-d', w.loop])
-            check(ops.loop_gone(w.loop), 'loop_still_attached')
-        step('loop_detach', detach_loop, critical=True)
-        try:
-            detached = w.loop if ops.loop_gone(w.loop) else None
-        except BaseException:
-            detached = None
-    if w.home_held:
-        step('home_restore', lambda: w.move_home(False))
-
-    # rev: release Debian chroot submounts and the optional data volume
-    # before the original helper; a busy m3_home_rw made it return rc=3.
-    released = step('return_mount_release', lambda: release_return_mounts(w))
-    if isinstance(released, dict):
-        emit('return_mount_release', 'observed', **released)
-
-    # rev (RCA-1419S): a verified udevd readback immediately before the
-    # helper.  This step can never block the return (fail-soft); it only makes
-    # the state attributable, so an initrd that stays up is diagnosable.
-    guard = getattr(w, 'udevd_guard', None)
-    if callable(guard):
-        udevd_state = step('udevd_quiesce', guard)
-        if isinstance(udevd_state, dict) and not udevd_state.get('ok'):
-            emit('udevd_quiesce', 'incomplete',
-                 status=udevd_state.get('status'),
-                 pids=udevd_state.get('pids', []),
-                 remaining=udevd_state.get('remaining', []))
-
-    manual_return = bool(getattr(getattr(ops, 'timers', None),
-                                 'manual_return', False))
-    verified_local_request = bool(getattr(w, 'return_request_verified', False))
-    local_normal = (manual_return and reason == 'local_return_request' and
-                    verified_local_request)
-    handoff = {'intent': None, 'progress': None, 'final': None}
-    if local_normal:
-        try:
-            write_handoff_receipt(w, 'return-intent.json', {
-                'schema': 1, 'attempt': w.marker, 'boot_sha16': w.boot_pin,
-                'reason': reason, 'phase': 'return_requested',
-                'verified_local_request': True, 'same_boot': True,
-                'same_attempt': True, 'manual_return': True})
-            handoff['intent'] = 'ok'
-        except (OSError, ValueError) as exc:
-            handoff['intent'] = error_summary(exc).get('error', type(exc).__name__)
-        emit('handoff_intent', 'ok' if handoff['intent'] == 'ok' else 'failed',
-             status=handoff['intent'])
-
-    proof = {}
-
-    def final_proofs():
-        table_now = ops.mounts()
-        home_ok = table_now.get(str(w.kde/'root')) == w.home_id
-        owned_gone = all(str(p) not in table_now for p, _ in w.owned)
-        proof.update(services_stopped=bool(services_quiesced),
-                     owned_mounts_gone=bool(owned_gone),
-                     loop_detached=bool(detached is not None),
-                     original_home_restored=bool(home_ok),
-                     zram_clean=bool(zram_clean))
-        check(home_ok, 'original_home_not_restored')
-        check(owned_gone, 'owned_mount_remains')
-        ops.persistent(w.receipt_path.parent)
-        check(ops.boot() == w.boot_pin, 'receipt_boot_changed')
-        check(0 <= ops.clock() < receipt_uptime_limit(ops), 'receipt_uptime')
-    step('final_proofs', final_proofs, critical=True)
-
-    def pre_helper_receipt():
-        now = ops.clock()
-        ops.receipt(w.receipt_path, dict(schema=1, phase='pre_original_safe_return',
-            attempt=w.marker, boot_sha16=w.boot_pin, uptime_monotonic=now, reason=reason,
-            detached_loop_device=detached, pre_return_verification=dict(
-                services_stopped=services_quiesced,
-                owned_mounts_gone=all(str(p) not in ops.mounts() for p, _ in w.owned),
-                loop_detached=detached is not None,
-                original_home_restored=not w.home_held, persistent_ext4=True, same_boot=True,
-                zram_clean=zram_clean),
-            zram=compact_zram_result(zram_status),
-            clean=bool(services_quiesced and zram_clean),
-            m3_cleanup_rc=None, dm_cleanup_rc=None, live_test_passed=False))
-    step('pre_helper_receipt', pre_helper_receipt, critical=True)
-
-    if local_normal:
-        try:
-            write_handoff_receipt(w, 'return-progress.json', {
-                'schema': 1, 'attempt': w.marker, 'boot_sha16': w.boot_pin,
-                'reason': reason, 'phase': 'pre_original_safe_return',
-                'verified_local_request': True,
-                'services_stopped': bool(services_quiesced),
-                'owned_mounts_gone': bool(proof.get('owned_mounts_gone')),
-                'loop_detached': bool(detached is not None),
-                'original_home_restored': bool(proof.get('original_home_restored')),
-                'zram_clean': bool(zram_clean),
-                'm3_cleanup_rc': None, 'dm_cleanup_rc': None},
-                )
-            handoff['progress'] = 'ok'
-        except (OSError, ValueError) as exc:
-            handoff['progress'] = error_summary(exc).get('error', type(exc).__name__)
-        emit('handoff_progress', 'ok' if handoff['progress'] == 'ok' else 'failed',
-             status=handoff['progress'])
-
-    def write_final_receipt(exc=None, helper_rc=None, helper_exited=False):
-        if not local_normal:
-            return None
-        try:
-            table_now = ops.mounts()
-        except BaseException:
-            table_now = {}
-        try:
-            codes = parse_helper_cleanup_log(w)
-        except BaseException:
-            codes = {'m3_cleanup_rc': None, 'dm_cleanup_rc': None}
-        owned_gone = all(str(p) not in table_now for p, _ in w.owned)
-        home_restored = (table_now.get(str(w.kde/'root')) == w.home_id)
-        home_unmounted = str(w.kde/'root') not in table_now
-        m3_unmounted = all(path not in table_now for path in M3_MOUNT_CANDIDATES)
-        dm_present = os.path.lexists(M3_DATA_DEVICE)
-        try:
-            for node in Path('/sys/block').glob('dm-*/dm/name'):
-                try:
-                    if node.read_text(encoding='ascii').strip() == 'm3_data_rw':
-                        dm_present = True
-                        break
-                except OSError:
-                    continue
-        except OSError:
-            pass
-        loop_detached_now = bool(detached is not None)
-        if w.loop:
-            try:
-                loop_detached_now = bool(ops.loop_gone(w.loop))
-            except BaseException:
-                loop_detached_now = False
-        same_boot = False
-        try:
-            same_boot = bool(ops.boot() == w.boot_pin)
-        except BaseException:
-            same_boot = False
-        cleanup_ok = (type(codes.get('m3_cleanup_rc')) is int
-                      and codes.get('m3_cleanup_rc') == 0
-                      and type(codes.get('dm_cleanup_rc')) is int
-                      and codes.get('dm_cleanup_rc') == 0)
-        record = {
-            'schema': 1, 'attempt': w.marker, 'boot_sha16': w.boot_pin,
-            'reason': reason, 'phase': 'original_helper_exited' if helper_exited else 'original_helper_state_uncertain',
-            'verified_local_request': True, 'same_boot': same_boot,
-            'same_attempt': True, 'helper_exited': bool(helper_exited),
-            'helper_rc': helper_rc,
-            'services_stopped': bool(services_quiesced),
-            'owned_mounts_gone': bool(owned_gone),
-            'loop_detached': bool(loop_detached_now),
-            'original_home_restored': bool(proof.get('original_home_restored', home_restored)),
-            'home_unmounted': bool(home_unmounted),
-            'm3_unmounted': bool(m3_unmounted),
-            'owned_dm_gone': bool(not dm_present),
-            'cleanup_codes_verified': bool(cleanup_ok),
-            'zram_clean': bool(zram_clean),
-            'm3_cleanup_rc': codes.get('m3_cleanup_rc'),
-            'dm_cleanup_rc': codes.get('dm_cleanup_rc'),
-            'detached_loop': detached,
-            'owned_mount_targets': handoff_mount_targets(w),
-            'error': None if exc is None else error_summary(exc).get('error', type(exc).__name__),
-        }
-        try:
-            write_handoff_receipt(w, 'return-final.json', record)
-            return 'ok'
-        except (OSError, ValueError) as exc2:
-            return error_summary(exc2).get('error', type(exc2).__name__)
-
-    # Absolutely last destructive step: the original helper must run even if
-    # every prior step failed. No new write may happen after it unmounts M3.
-    emit('original_helper', 'begin')
-    try:
-        result = ops.helper(w)
-    except BaseException as exc:
-        w.return_finished = True
-        try:
-            persist_return_failure(w, reason, exc)
-        except BaseException:
-            pass
-        helper_rc = None
-        helper_exited = False
-        cmd_fail = getattr(ops, 'last_cmd_fail', None)
-        if isinstance(cmd_fail, dict) and type(cmd_fail.get('rc')) is int:
-            helper_rc = cmd_fail.get('rc')
-            helper_exited = True
-        try:
-            ops.persistent(w.receipt_path.parent)
-            emit('original_helper', 'failed', **error_summary(exc, cmd_fail))
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
-        handoff['final'] = write_final_receipt(exc, helper_rc, helper_exited)
-        emit('handoff_final', 'ok' if handoff['final'] == 'ok' else 'failed',
-             status=handoff['final'])
-        raise ValueError('original_helper_failed') from None
-    w.return_finished = True
-    handoff['final'] = write_final_receipt(None, 0, True)
-    emit('original_helper', 'ok', teardown_failures=len(failures))
-    return result
+    return _TeardownRun(
+        window, reason, journal_factory=journal_factory, stopper=stopper,
+        zram=zram).execute()
 
 
 def recover_teardown(window):
@@ -1212,14 +1385,16 @@ def recover_teardown(window):
     w, ops = window, window.ops
     try:
         table = ops.mounts()
-    except BaseException:
+    except BaseException as exc:
+        _diagnose(w, 'recover_teardown', 'mounts.table', exc)
         table = {}
     for data_path in (str(w.kde/'root/data'), str(w.holding/'data'),
                       M3_DATA_MOUNT):
         try:
             if data_path in ops.mounts():
                 ops.command(['umount', data_path])
-        except BaseException:
+        except BaseException as exc:
+            _diagnose(w, 'recover_teardown', 'data_umount', exc)
             pass
     for target, identity in reversed(getattr(w, 'owned', [])):
         try:
@@ -1233,26 +1408,31 @@ def recover_teardown(window):
                 try:
                     if ops.mounts().get(sub) == sub_id:
                         ops.command(['umount', sub])
-                except BaseException:
+                except BaseException as exc:
+                    _diagnose(w, 'recover_teardown', 'child_umount', exc)
                     continue
             if ops.mounts().get(str(target)) == identity:
                 ops.command(['umount', str(target)])
-        except BaseException:
+        except BaseException as exc:
+            _diagnose(w, 'recover_teardown', 'owned_umount', exc)
             continue
     try:
         if getattr(w, 'loop', None):
             ops.prove_loop(w.loop, w.erofs)
             ops.command(['losetup', '-d', w.loop])
-    except BaseException:
+    except BaseException as exc:
+        _diagnose(w, 'recover_teardown', 'loop_detach', exc)
         pass
     try:
         if getattr(w, 'home_held', False):
             w.move_home(False)
-    except BaseException:
+    except BaseException as exc:
+        _diagnose(w, 'recover_teardown', 'home_restore', exc)
         pass
     try:
         release_return_mounts(w)
-    except BaseException:
+    except BaseException as exc:
+        _diagnose(w, 'recover_teardown', 'return_mount_release', exc)
         pass
     w.return_finished = True
     try:
@@ -1260,7 +1440,8 @@ def recover_teardown(window):
     except BaseException as exc:
         try:
             persist_return_failure(w, 'recover_teardown', exc)
-        except BaseException:
+        except BaseException as persist_exc:
+            _diagnose(w, 'recover_teardown', 'persist_failure', persist_exc)
             pass
         raise
 

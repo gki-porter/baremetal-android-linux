@@ -70,8 +70,8 @@ All options:
 | `--modules-dir DIR` | Copy regular files into `/lib/modules/`. |
 | `--e2fsck PATH` | AArch64 ELF `e2fsck` installed at `/sbin/e2fsck` in the M3 template. |
 | `--m3-manifest PATH` | Inject a JSON object as `/m3-manifest.json`; without this option the M3 template omits that file. |
-| `--storage-helpers-dir DIR` | Install real `m3-mount-existing.py`, `dm_linear_helper.py` and `verify_readback.py` from `DIR`. |
-| `--allow-stub` | Offline CI/template validation only: install a valid POSIX `sh` placeholder, the three minimal valid storage-helper stubs and an idempotent No-PC `/init` branch wrapper instead of requiring real binaries. |
+| `--storage-helpers-dir DIR` | Install real `m3-mount-existing.py`, `dm_linear_helper.py` and `verify_readback.py` from `DIR` (default: `core/initrd/storage-helpers`). |
+| `--allow-stub` | Offline CI/template validation only: install a valid POSIX `sh` placeholder and an idempotent No-PC `/init` branch wrapper instead of requiring real busybox binaries; the three real storage helpers are still packed from `core/initrd/storage-helpers`. |
 | `--dry-run` | Print full member lists and expected paths; write no files. |
 
 Without `--busybox`, a normal build fails closed; `--allow-stub` is intended

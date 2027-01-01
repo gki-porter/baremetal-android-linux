@@ -1433,6 +1433,304 @@ def append_fatal_signal_bootargs(data: bytes) -> tuple[bytes, dict]:
     return append_bootargs_tokens(data, FATAL_SIGNAL_BOOTARGS_TOKENS)
 
 
+def _tier2_partition_runs(runs, mode, e8c_lo, e8c_hi, e880_lo, e880_hi,
+                         lcp_lo, lcp_hi, existing_covered):
+    g8c: list[tuple[int, int]] = []
+    g880: list[tuple[int, int]] = []
+    gsafe: list[tuple[int, int]] = []
+    for start, size in runs:
+        rem = [(start, start + size)]
+        in8c, rem = _split_intersect(rem, e8c_lo, e8c_hi)
+        g8c.extend(in8c)
+        if mode == "tier2_8c_880":
+            in880, rem = _split_intersect(rem, e880_lo, e880_hi)
+            _inlcp, in880rest = _split_intersect(in880, lcp_lo, lcp_hi)
+            g880.extend(in880rest)
+        uncov = _subtract_intervals(rem, existing_covered)
+        gsafe.extend(uncov)
+    g8c = _normalize_ranges(g8c)
+    g880 = _normalize_ranges(g880)
+    gsafe = _normalize_ranges(gsafe)
+    if mode == "tier2_8c" and g880:
+        raise AssertionError("unexpected g880 in tier2_8c")
+    return g8c, g880, gsafe
+
+
+def _tier2_bootargs_tokens(fatal_sig_diag, isolate_big_boot, boot_six_cpus):
+    tokens: list[str] = []
+    if fatal_sig_diag:
+        tokens.extend(FATAL_SIGNAL_BOOTARGS_TOKENS)
+    if isolate_big_boot:
+        tokens.append(ISOLATE_BIG_BOOT_BOOTARGS_TOKEN)
+    if boot_six_cpus:
+        if isolate_big_boot:
+            raise CandidateError(
+                "boot_six_cpus conflicts with isolate_big_boot")
+        tokens.append(BOOT_SIX_CPUS_TOKEN)
+    return tokens
+
+
+def _tier2_baseline_expected(baseline, baseline_fdt, bootargs_tokens):
+    if not bootargs_tokens:
+        return baseline_fdt
+    with_bootargs, _info = append_bootargs_tokens(baseline, bootargs_tokens)
+    return fdtmod.parse_fdt(with_bootargs)
+
+
+def _tier2_unique_safe_name(rm):
+    existing_names = {c.name for c in rm.children}
+    safe_name = "codex_exclude_kgsl"
+    suffix = 0
+    while safe_name in existing_names:
+        suffix += 1
+        safe_name = f"codex_exclude_kgsl_{suffix}"
+    return safe_name
+
+
+def _tier2_node_specs(env8c, mode, safe_name, gsafe_cur, g880_cur,
+                      lcp_lo, lcp_hi, reg_nameoff, add_no_map, nomap_nameoff):
+    node_specs: list[dict] = []
+    repl: dict[str, bytes] = {}
+    repl8c_parts: list[bytes] = []
+    if env8c:
+        for i, (a, b) in enumerate(env8c):
+            nm = ("codex_exclude_8c" if len(env8c) == 1
+                  else f"codex_exclude_8c_{i}")
+            entries = [(a, b - a)]
+            repl8c_parts.append(_serialize_node_entries(
+                nm, reg_nameoff, entries, add_no_map, nomap_nameoff))
+            node_specs.append({
+                "name": nm,
+                "kind": "codex_exclude_8c_envelope",
+                "entries": [[hexint(a), hexint(b - a)]],
+            })
+    if mode == "tier2_8c_880":
+        entries880 = [(lcp_lo, lcp_hi - lcp_lo)]
+        entries880 += [(a, b - a) for a, b in g880_cur]
+        repl["codex_exclude_880"] = _serialize_node_entries(
+            "codex_exclude_880", reg_nameoff, entries880,
+            add_no_map, nomap_nameoff)
+        node_specs.append({
+            "name": "codex_exclude_880",
+            "kind": "lcp_dare_plus_880_kgsl",
+            "entries": [[hexint(a), hexint(sz)] for a, sz in entries880],
+        })
+    if gsafe_cur:
+        entries_safe = [(a, b - a) for a, b in gsafe_cur]
+        repl8c_parts.append(_serialize_node_entries(
+            safe_name, reg_nameoff, entries_safe,
+            add_no_map, nomap_nameoff))
+        node_specs.append({
+            "name": safe_name,
+            "kind": "baseline_safe_kgsl_protection",
+            "entries": [[hexint(a), hexint(sz)] for a, sz in entries_safe],
+        })
+    repl["codex_exclude_8c"] = b"".join(repl8c_parts)
+    return node_specs, repl
+
+
+def _tier2_try_replace(baseline, repl, bootargs_tokens):
+    try:
+        out = _replace_reserved_nodes(baseline, repl)
+    except CandidateError as exc:
+        if "exceeds DTB span" not in str(exc):
+            raise
+        out = None
+    bootargs_info = None
+    if out is not None and bootargs_tokens:
+        try:
+            out, bootargs_info = append_bootargs_tokens(out, bootargs_tokens)
+        except CandidateError as exc:
+            if "exceeds DTB span" not in str(exc):
+                raise
+            out = None
+    return out, bootargs_info
+
+
+def _tier2_fit_candidate(baseline, mode, g8c, g880, gsafe, max_nodes,
+                         lcp_lo, lcp_hi, reg_nameoff, add_no_map,
+                         nomap_nameoff, safe_name, bootargs_tokens):
+    fixed_nodes = (1 if mode == "tier2_8c_880" else 0) + (1 if gsafe else 0)
+    if fixed_nodes > max_nodes:
+        raise CandidateError(
+            f"fixed nodes {fixed_nodes} exceed max_nodes={max_nodes}")
+    remaining_budget = max_nodes - fixed_nodes
+    if g8c and remaining_budget < 1:
+        raise CandidateError(
+            "no node budget left for codex_exclude_8c envelopes")
+    n8c = min(len(g8c), remaining_budget) if g8c else 0
+    gsafe_cur = gsafe
+    g880_cur = g880
+    while True:
+        env8c = greedy_gap_coalesce(g8c, n8c) if g8c else []
+        node_specs, repl = _tier2_node_specs(
+            env8c, mode, safe_name, gsafe_cur, g880_cur, lcp_lo, lcp_hi,
+            reg_nameoff, add_no_map, nomap_nameoff)
+        if len(node_specs) > max_nodes:
+            raise CandidateError("node budget exceeded")
+        out, bootargs_info = _tier2_try_replace(
+            baseline, repl, bootargs_tokens)
+        if out is not None:
+            return (out, env8c, node_specs, gsafe_cur, g880_cur,
+                    bootargs_info)
+        if len(gsafe_cur) > 1:
+            gsafe_cur = _coalesce_one(gsafe_cur)
+        elif len(g880_cur) > 1:
+            g880_cur = _coalesce_one(g880_cur)
+        elif n8c > 1:
+            n8c -= 1
+        elif len(env8c) > 1:
+            raise CandidateError("candidate exceeds DTB span")
+        else:
+            raise CandidateError(
+                f"candidate exceeds DTB span even with minimal "
+                f"{len(node_specs)} nodes")
+
+
+def _tier2_check_header_projection(out, baseline_fdt, baseline_expected,
+                                   mode, safe_name):
+    cand_fdt = fdtmod.parse_fdt(out)
+    if len(out) > DTB_SPAN:
+        raise CandidateError(
+            f"candidate exceeds DTB span: {len(out)} > {DTB_SPAN}")
+    if (cand_fdt.header["magic"] != fdtmod.FDT_MAGIC
+            or cand_fdt.header["version"] != 17
+            or cand_fdt.header["last_comp_version"] != 16
+            or cand_fdt.header["totalsize"] != len(out)):
+        raise CandidateError("candidate FDT header invalid")
+    base_mem = baseline_fdt.find_path("/memory")
+    cand_mem = cand_fdt.find_path("/memory")
+    if (cand_fdt.struct[cand_mem.start:cand_mem.end]
+            != baseline_fdt.struct[base_mem.start:base_mem.end]):
+        raise CandidateError("/memory node bytes changed")
+    changed_paths = [
+        n.path for n in cand_fdt.nodes
+        if n.path.startswith("/reserved-memory/codex_exclude_8c")
+        or n.path.startswith(f"/reserved-memory/{safe_name}")
+        or (mode == "tier2_8c_880"
+            and n.path == "/reserved-memory/codex_exclude_880")
+    ]
+    drop_base = ["/reserved-memory/codex_exclude_8c"]
+    if mode == "tier2_8c_880":
+        drop_base.append("/reserved-memory/codex_exclude_880")
+    if (fdtmod.semantic_projection(baseline_expected, drop_base)
+            != fdtmod.semantic_projection(cand_fdt, changed_paths)):
+        raise CandidateError("non-target DTB nodes changed unexpectedly")
+    return cand_fdt
+
+
+def _tier2_check_coverage(cand_fdt, runs, mode, lcp_lo, lcp_hi):
+    coverage = _exact_page_coverage(cand_fdt, runs)
+    if coverage["total_pages"] != sum(s // PAGE for _, s in runs):
+        raise CandidateError("coverage total page mismatch")
+    if coverage["exposed_pages"] != 0:
+        raise CandidateError(
+            f"candidate exposes {coverage['exposed_pages']} KGSL pages: "
+            f"{coverage['exposed_examples']}")
+    reserved_union = merge_intervals(
+        [(a, b) for a, b, _ in fdtmod.all_reserved_regions(cand_fdt)])
+    lcp_covered = _interval_covered_bytes(
+        reserved_union, lcp_lo, lcp_hi) == (lcp_hi - lcp_lo)
+    if not lcp_covered:
+        raise CandidateError("lcp_dare interval not fully covered")
+    if mode == "tier2_8c_880":
+        node880 = _unique_rm_node(cand_fdt, "codex_exclude_880")
+        ac, sc = fdtmod.reserved_memory_cells(cand_fdt)
+        regs880 = fdtmod.reg_entries(node880, ac, sc)
+        if not any(a <= lcp_lo and a + s >= lcp_hi for a, s in regs880):
+            raise CandidateError("codex_exclude_880 lost lcp_dare range")
+    return coverage, lcp_covered
+
+
+def _tier2_release_stats(mode, env8c, g880_cur, gsafe_cur, g8c,
+                         e8c_lo, e8c_hi, e880_lo, e880_hi, lcp_lo, lcp_hi):
+    release_8c = _complement(e8c_lo, e8c_hi, env8c)
+    if mode == "tier2_8c_880":
+        kept880 = [(lcp_lo, lcp_hi)] + g880_cur
+        release_880 = _complement(e880_lo, e880_hi, kept880)
+    else:
+        release_880 = []
+    release_all = _normalize_ranges(release_8c + release_880)
+    rel8c_bytes = sum(b - a for a, b in release_8c)
+    rel880_bytes = sum(b - a for a, b in release_880)
+    rel_total = rel8c_bytes + rel880_bytes
+    new_safe_bytes = sum(b - a for a, b in gsafe_cur)
+    net_release = rel_total - new_safe_bytes
+    projected_kb = BASELINE_MEMTOTAL_KB + net_release // 1024
+    pages_8c = sum((b - a) // PAGE for a, b in g8c)
+    kept_8c_pages = sum((b - a) // PAGE for a, b in env8c)
+    return {
+        "release_8c": release_8c, "release_880": release_880,
+        "release_all": release_all, "rel8c_bytes": rel8c_bytes,
+        "rel880_bytes": rel880_bytes, "rel_total": rel_total,
+        "new_safe_bytes": new_safe_bytes, "net_release": net_release,
+        "projected_kb": projected_kb, "pages_8c": pages_8c,
+        "kept_8c_pages": kept_8c_pages,
+    }
+
+
+def _tier2_build_info(mode, max_nodes, node_specs, out, add_no_map,
+                      e8c_lo, e8c_hi, e880_lo, e880_hi, lcp_lo, lcp_hi,
+                      lcp_covered, env8c, g880_cur, gsafe_cur, g8c,
+                      rel, coverage, bootargs_info, fatal_sig_diag,
+                      isolate_big_boot, boot_six_cpus):
+    info = {
+        "mode": mode,
+        "max_nodes": max_nodes,
+        "node_count": len(node_specs),
+        "nodes": node_specs,
+        "dtb_span_bytes": DTB_SPAN,
+        "bytes": len(out),
+        "margin_bytes": DTB_SPAN - len(out),
+        "sha256": sha256(out),
+        "double_build_byte_identical": True,
+        "add_no_map": add_no_map,
+        "baseline_8c": [hexint(e8c_lo), hexint(e8c_hi)],
+        "baseline_880": [hexint(e880_lo), hexint(e880_hi)],
+        "lcp_dare": [hexint(lcp_lo), hexint(lcp_hi)],
+        "lcp_dare_covered": lcp_covered,
+        "kept_8c_envelopes": [[hexint(a), hexint(b)] for a, b in env8c],
+        "kept_880": ([[hexint(a), hexint(b)]
+                      for a, b in ([(lcp_lo, lcp_hi)] + g880_cur)]
+                     if mode == "tier2_8c_880" else None),
+        "new_safe_reserved": [[hexint(a), hexint(b)] for a, b in gsafe_cur],
+        "kgsl_pages_in_8c": rel["pages_8c"],
+        "kgsl_pages_8c_envelope": rel["kept_8c_pages"],
+        "envelope_gap_overhead_pages_8c":
+            rel["kept_8c_pages"] - rel["pages_8c"],
+        "release_ranges_8c": [[hexint(a), hexint(b)]
+                              for a, b in rel["release_8c"]],
+        "release_ranges_880": [[hexint(a), hexint(b)]
+                               for a, b in rel["release_880"]],
+        "release_ranges_total": [[hexint(a), hexint(b)]
+                                 for a, b in rel["release_all"]],
+        "release_bytes_8c": rel["rel8c_bytes"],
+        "release_bytes_880": rel["rel880_bytes"],
+        "release_bytes_total": rel["rel_total"],
+        "release_mib_total": rel["rel_total"] / (1024 * 1024),
+        "new_safe_reserved_bytes": rel["new_safe_bytes"],
+        "net_release_bytes": rel["net_release"],
+        "net_release_mib": rel["net_release"] / (1024 * 1024),
+        "net_release_gib": rel["net_release"] / (1024 ** 3),
+        "memtotal_projection": {
+            "baseline_memtotal_kb": BASELINE_MEMTOTAL_KB,
+            "delta_kb": rel["net_release"] // 1024,
+            "projected_memtotal_kb": rel["projected_kb"],
+            "projected_memtotal_gib": rel["projected_kb"] / (1024 * 1024),
+        },
+        "kgsl_secure_coverage": coverage,
+    }
+    if fatal_sig_diag:
+        info["bootargs_diagnostics"] = bootargs_info
+    if isolate_big_boot:
+        info["isolate_big_boot"] = True
+        info["bootargs_isolation"] = bootargs_info
+    if boot_six_cpus:
+        info["boot_six_cpus"] = True
+        info["bootargs_cpu_limit"] = bootargs_info
+    return info
+
+
 def build_tier2_minimal_envelope(
         baseline: bytes,
         runs: list[tuple[int, int]],
@@ -1456,255 +1754,47 @@ def build_tier2_minimal_envelope(
     baseline_fdt = fdtmod.parse_fdt(baseline)
     _check_baseline_structure(baseline_fdt)
     rm = baseline_fdt.find_path("/reserved-memory")
-    reg_nameoff = _unique_rm_node(baseline_fdt, "codex_exclude_8c").prop("reg").nameoff
+    reg_nameoff = _unique_rm_node(
+        baseline_fdt, "codex_exclude_8c").prop("reg").nameoff
     if baseline_fdt.strings[reg_nameoff:].split(b"\0", 1)[0] != b"reg":
         raise CandidateError("bad reg nameoff")
     nomap_nameoff = None
     if add_no_map:
         nomap_nameoff = fdtmod._find_existing_nameoff(baseline_fdt, "no-map")
-
     e8c_lo, e8c_size = BASELINE_8C
     e8c_hi = e8c_lo + e8c_size
     e880_lo, e880_size = BASELINE_880
     e880_hi = e880_lo + e880_size
     lcp_lo, lcp_hi = LCP_DARE
-
     exclude_names = {"codex_exclude_8c"}
     if mode == "tier2_8c_880":
         exclude_names.add("codex_exclude_880")
-    existing_covered = _reserved_intervals_excluding(baseline_fdt, exclude_names)
-
-    g8c: list[tuple[int, int]] = []
-    g880: list[tuple[int, int]] = []
-    gsafe: list[tuple[int, int]] = []
-    for start, size in runs:
-        rem = [(start, start + size)]
-        in8c, rem = _split_intersect(rem, e8c_lo, e8c_hi)
-        g8c.extend(in8c)
-        if mode == "tier2_8c_880":
-            in880, rem = _split_intersect(rem, e880_lo, e880_hi)
-            _inlcp, in880rest = _split_intersect(in880, lcp_lo, lcp_hi)
-            g880.extend(in880rest)
-        uncov = _subtract_intervals(rem, existing_covered)
-        gsafe.extend(uncov)
-    g8c = _normalize_ranges(g8c)
-    g880 = _normalize_ranges(g880)
-    gsafe = _normalize_ranges(gsafe)
-    if mode == "tier2_8c" and g880:
-        raise AssertionError("unexpected g880 in tier2_8c")
-    bootargs_tokens: list[str] = []
-    if fatal_sig_diag:
-        bootargs_tokens.extend(FATAL_SIGNAL_BOOTARGS_TOKENS)
-    if isolate_big_boot:
-        bootargs_tokens.append(ISOLATE_BIG_BOOT_BOOTARGS_TOKEN)
-    if boot_six_cpus:
-        if isolate_big_boot:
-            raise CandidateError(
-                "boot_six_cpus conflicts with isolate_big_boot")
-        bootargs_tokens.append(BOOT_SIX_CPUS_TOKEN)
-    if bootargs_tokens:
-        baseline_with_bootargs, _baseline_bootargs_info = \
-            append_bootargs_tokens(baseline, bootargs_tokens)
-        baseline_expected_fdt = fdtmod.parse_fdt(baseline_with_bootargs)
-    else:
-        baseline_expected_fdt = baseline_fdt
-
-    fixed_nodes = (1 if mode == "tier2_8c_880" else 0) + (1 if gsafe else 0)
-    if fixed_nodes > max_nodes:
-        raise CandidateError(f"fixed nodes {fixed_nodes} exceed max_nodes={max_nodes}")
-    remaining_budget = max_nodes - fixed_nodes
-    if g8c and remaining_budget < 1:
-        raise CandidateError("no node budget left for codex_exclude_8c envelopes")
-    n8c = min(len(g8c), remaining_budget) if g8c else 0
-
-    gsafe_cur = gsafe
-    g880_cur = g880
-    existing_names = {c.name for c in rm.children}
-    safe_name = "codex_exclude_kgsl"
-    suffix = 0
-    while safe_name in existing_names:
-        suffix += 1
-        safe_name = f"codex_exclude_kgsl_{suffix}"
-
-    while True:
-        env8c = greedy_gap_coalesce(g8c, n8c) if g8c else []
-        node_specs: list[dict] = []
-        repl: dict[str, bytes] = {}
-        repl8c_parts: list[bytes] = []
-        if env8c:
-            for i, (a, b) in enumerate(env8c):
-                nm = "codex_exclude_8c" if len(env8c) == 1 else f"codex_exclude_8c_{i}"
-                entries = [(a, b - a)]
-                repl8c_parts.append(_serialize_node_entries(
-                    nm, reg_nameoff, entries, add_no_map, nomap_nameoff))
-                node_specs.append({
-                    "name": nm,
-                    "kind": "codex_exclude_8c_envelope",
-                    "entries": [[hexint(a), hexint(b - a)]],
-                })
-        if mode == "tier2_8c_880":
-            entries880 = [(lcp_lo, lcp_hi - lcp_lo)]
-            entries880 += [(a, b - a) for a, b in g880_cur]
-            repl["codex_exclude_880"] = _serialize_node_entries(
-                "codex_exclude_880", reg_nameoff, entries880,
-                add_no_map, nomap_nameoff)
-            node_specs.append({
-                "name": "codex_exclude_880",
-                "kind": "lcp_dare_plus_880_kgsl",
-                "entries": [[hexint(a), hexint(sz)] for a, sz in entries880],
-            })
-        if gsafe_cur:
-            entries_safe = [(a, b - a) for a, b in gsafe_cur]
-            repl8c_parts.append(_serialize_node_entries(
-                safe_name, reg_nameoff, entries_safe,
-                add_no_map, nomap_nameoff))
-            node_specs.append({
-                "name": safe_name,
-                "kind": "baseline_safe_kgsl_protection",
-                "entries": [[hexint(a), hexint(sz)] for a, sz in entries_safe],
-            })
-        repl["codex_exclude_8c"] = b"".join(repl8c_parts)
-        if len(node_specs) > max_nodes:
-            raise CandidateError("node budget exceeded")
-        try:
-            out = _replace_reserved_nodes(baseline, repl)
-        except CandidateError as exc:
-            if "exceeds DTB span" not in str(exc):
-                raise
-            out = None
-        bootargs_info = None
-        if out is not None and bootargs_tokens:
-            try:
-                out, bootargs_info = append_bootargs_tokens(out, bootargs_tokens)
-            except CandidateError as exc:
-                if "exceeds DTB span" not in str(exc):
-                    raise
-                out = None
-        if out is not None:
-            break
-        if len(gsafe_cur) > 1:
-            gsafe_cur = _coalesce_one(gsafe_cur)
-        elif len(g880_cur) > 1:
-            g880_cur = _coalesce_one(g880_cur)
-        elif n8c > 1:
-            n8c -= 1
-        elif len(env8c) > 1:
-            raise CandidateError("candidate exceeds DTB span")
-        else:
-            raise CandidateError(
-                f"candidate exceeds DTB span even with minimal {len(node_specs)} nodes")
-
-    cand_fdt = fdtmod.parse_fdt(out)
-    if len(out) > DTB_SPAN:
-        raise CandidateError(f"candidate exceeds DTB span: {len(out)} > {DTB_SPAN}")
-    if cand_fdt.header["magic"] != fdtmod.FDT_MAGIC or \
-            cand_fdt.header["version"] != 17 or \
-            cand_fdt.header["last_comp_version"] != 16 or \
-            cand_fdt.header["totalsize"] != len(out):
-        raise CandidateError("candidate FDT header invalid")
-    base_mem = baseline_fdt.find_path("/memory")
-    cand_mem = cand_fdt.find_path("/memory")
-    if cand_fdt.struct[cand_mem.start:cand_mem.end] != \
-            baseline_fdt.struct[base_mem.start:base_mem.end]:
-        raise CandidateError("/memory node bytes changed")
-    changed_paths = [
-        n.path for n in cand_fdt.nodes
-        if n.path.startswith("/reserved-memory/codex_exclude_8c") or
-        n.path.startswith(f"/reserved-memory/{safe_name}") or
-        (mode == "tier2_8c_880" and
-         n.path == "/reserved-memory/codex_exclude_880")
-    ]
-    drop_base = ["/reserved-memory/codex_exclude_8c"]
-    if mode == "tier2_8c_880":
-        drop_base.append("/reserved-memory/codex_exclude_880")
-    if fdtmod.semantic_projection(baseline_expected_fdt, drop_base) != \
-            fdtmod.semantic_projection(cand_fdt, changed_paths):
-        raise CandidateError("non-target DTB nodes changed unexpectedly")
-
-    coverage = _exact_page_coverage(cand_fdt, runs)
-    if coverage["total_pages"] != sum(s // PAGE for _, s in runs):
-        raise CandidateError("coverage total page mismatch")
-    if coverage["exposed_pages"] != 0:
-        raise CandidateError(
-            f"candidate exposes {coverage['exposed_pages']} KGSL pages: "
-            f"{coverage['exposed_examples']}")
-    reserved_union = merge_intervals(
-        [(a, b) for a, b, _ in fdtmod.all_reserved_regions(cand_fdt)])
-    lcp_covered = _interval_covered_bytes(
-        reserved_union, lcp_lo, lcp_hi) == (lcp_hi - lcp_lo)
-    if not lcp_covered:
-        raise CandidateError("lcp_dare interval not fully covered")
-    if mode == "tier2_8c_880":
-        node880 = _unique_rm_node(cand_fdt, "codex_exclude_880")
-        ac, sc = fdtmod.reserved_memory_cells(cand_fdt)
-        regs880 = fdtmod.reg_entries(node880, ac, sc)
-        if not any(a <= lcp_lo and a + s >= lcp_hi for a, s in regs880):
-            raise CandidateError("codex_exclude_880 lost lcp_dare range")
-
-    release_8c = _complement(e8c_lo, e8c_hi, env8c)
-    if mode == "tier2_8c_880":
-        kept880 = [(lcp_lo, lcp_hi)] + g880_cur
-        release_880 = _complement(e880_lo, e880_hi, kept880)
-    else:
-        release_880 = []
-    release_all = _normalize_ranges(release_8c + release_880)
-    rel8c_bytes = sum(b - a for a, b in release_8c)
-    rel880_bytes = sum(b - a for a, b in release_880)
-    rel_total = rel8c_bytes + rel880_bytes
-    new_safe_bytes = sum(b - a for a, b in gsafe_cur)
-    net_release = rel_total - new_safe_bytes
-    projected_kb = BASELINE_MEMTOTAL_KB + net_release // 1024
-    pages_8c = sum((b - a) // PAGE for a, b in g8c)
-    kept_8c_pages = sum((b - a) // PAGE for a, b in env8c)
-    info = {
-        "mode": mode,
-        "max_nodes": max_nodes,
-        "node_count": len(node_specs),
-        "nodes": node_specs,
-        "dtb_span_bytes": DTB_SPAN,
-        "bytes": len(out),
-        "margin_bytes": DTB_SPAN - len(out),
-        "sha256": sha256(out),
-        "double_build_byte_identical": True,
-        "add_no_map": add_no_map,
-        "baseline_8c": [hexint(e8c_lo), hexint(e8c_hi)],
-        "baseline_880": [hexint(e880_lo), hexint(e880_hi)],
-        "lcp_dare": [hexint(lcp_lo), hexint(lcp_hi)],
-        "lcp_dare_covered": lcp_covered,
-        "kept_8c_envelopes": [[hexint(a), hexint(b)] for a, b in env8c],
-        "kept_880": ([[hexint(a), hexint(b)] for a, b in ([(lcp_lo, lcp_hi)] + g880_cur)]
-                     if mode == "tier2_8c_880" else None),
-        "new_safe_reserved": [[hexint(a), hexint(b)] for a, b in gsafe_cur],
-        "kgsl_pages_in_8c": pages_8c,
-        "kgsl_pages_8c_envelope": kept_8c_pages,
-        "envelope_gap_overhead_pages_8c": kept_8c_pages - pages_8c,
-        "release_ranges_8c": [[hexint(a), hexint(b)] for a, b in release_8c],
-        "release_ranges_880": [[hexint(a), hexint(b)] for a, b in release_880],
-        "release_ranges_total": [[hexint(a), hexint(b)] for a, b in release_all],
-        "release_bytes_8c": rel8c_bytes,
-        "release_bytes_880": rel880_bytes,
-        "release_bytes_total": rel_total,
-        "release_mib_total": rel_total / (1024 * 1024),
-        "new_safe_reserved_bytes": new_safe_bytes,
-        "net_release_bytes": net_release,
-        "net_release_mib": net_release / (1024 * 1024),
-        "net_release_gib": net_release / (1024 ** 3),
-        "memtotal_projection": {
-            "baseline_memtotal_kb": BASELINE_MEMTOTAL_KB,
-            "delta_kb": net_release // 1024,
-            "projected_memtotal_kb": projected_kb,
-            "projected_memtotal_gib": projected_kb / (1024 * 1024),
-        },
-        "kgsl_secure_coverage": coverage,
-    }
-    if fatal_sig_diag:
-        info["bootargs_diagnostics"] = bootargs_info
-    if isolate_big_boot:
-        info["isolate_big_boot"] = True
-        info["bootargs_isolation"] = bootargs_info
-    if boot_six_cpus:
-        info["boot_six_cpus"] = True
-        info["bootargs_cpu_limit"] = bootargs_info
+    existing_covered = _reserved_intervals_excluding(
+        baseline_fdt, exclude_names)
+    g8c, g880, gsafe = _tier2_partition_runs(
+        runs, mode, e8c_lo, e8c_hi, e880_lo, e880_hi, lcp_lo, lcp_hi,
+        existing_covered)
+    bootargs_tokens = _tier2_bootargs_tokens(
+        fatal_sig_diag, isolate_big_boot, boot_six_cpus)
+    baseline_expected_fdt = _tier2_baseline_expected(
+        baseline, baseline_fdt, bootargs_tokens)
+    safe_name = _tier2_unique_safe_name(rm)
+    (out, env8c, node_specs, gsafe_cur, g880_cur,
+     bootargs_info) = _tier2_fit_candidate(
+        baseline, mode, g8c, g880, gsafe, max_nodes, lcp_lo, lcp_hi,
+        reg_nameoff, add_no_map, nomap_nameoff, safe_name, bootargs_tokens)
+    cand_fdt = _tier2_check_header_projection(
+        out, baseline_fdt, baseline_expected_fdt, mode, safe_name)
+    coverage, lcp_covered = _tier2_check_coverage(
+        cand_fdt, runs, mode, lcp_lo, lcp_hi)
+    rel = _tier2_release_stats(
+        mode, env8c, g880_cur, gsafe_cur, g8c,
+        e8c_lo, e8c_hi, e880_lo, e880_hi, lcp_lo, lcp_hi)
+    info = _tier2_build_info(
+        mode, max_nodes, node_specs, out, add_no_map,
+        e8c_lo, e8c_hi, e880_lo, e880_hi, lcp_lo, lcp_hi,
+        lcp_covered, env8c, g880_cur, gsafe_cur, g8c, rel, coverage,
+        bootargs_info, fatal_sig_diag, isolate_big_boot, boot_six_cpus)
     return out, info
 
 

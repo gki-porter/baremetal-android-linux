@@ -459,14 +459,15 @@ def _validate_timers(value, path):
     return timers
 
 
-def validate_profile(doc, source=None):
-    """Validate a parsed profile document; return the same object on success."""
+def _validate_root_sections(doc, source):
     _as_mapping(doc, "root")
     for section in ("schema",) + REQUIRED_SECTIONS:
         if section not in doc:
             raise ProfileError("missing_section:" + section, source)
     _require(doc["schema"] == SCHEMA_VERSION, "unsupported_schema")
 
+
+def _validate_device_section(doc):
     device = _get_path(doc, "device")
     _as_mapping(device, "device")
     _as_str(_get_path(device, "id"), "device.id", pattern=SLUG_RE)
@@ -479,6 +480,8 @@ def validate_profile(doc, source=None):
     _as_str_list(_get_path(device, "model_ids"), "device.model_ids",
                  nonempty=True)
 
+
+def _validate_memory_section(doc):
     memory = _get_path(doc, "memory")
     _as_mapping(memory, "memory")
     kernel = _as_int(_get_path(memory, "kernel_span_addr"),
@@ -503,9 +506,15 @@ def validate_profile(doc, source=None):
                        "memory.max_compressed_initrd", minimum=1)
     max_uncomp = _as_int(_get_path(memory, "max_uncompressed_initrd"),
                          "memory.max_uncompressed_initrd", minimum=1)
-    _require(max_uncomp >= max_comp, "range_max:memory.max_uncompressed_initrd")
-    _require(dtb > kernel and initrd_end > initrd, "memory_order:initrd_end")
+    _require(max_uncomp >= max_comp,
+             "range_max:memory.max_uncompressed_initrd")
+    _require(dtb > kernel and initrd_end > initrd,
+             "memory_order:initrd_end")
+    return {"kernel": kernel, "initrd": initrd, "dtb": dtb,
+            "initrd_end": initrd_end}
 
+
+def _validate_dtb_section(doc):
     dtb_doc = _get_path(doc, "dtb")
     _as_mapping(dtb_doc, "dtb")
     policy = _as_str(_get_path(dtb_doc, "patch_policy"), "dtb.patch_policy")
@@ -519,6 +528,8 @@ def validate_profile(doc, source=None):
     _as_bool(_get_path(dtb_doc, "require_bootargs_cpu_limit"),
              "dtb.require_bootargs_cpu_limit")
 
+
+def _validate_input_section(doc, memory_values):
     inp = _get_path(doc, "input")
     _as_mapping(inp, "input")
     _as_str_list(_get_path(inp, "touch_device_names"),
@@ -551,9 +562,12 @@ def validate_profile(doc, source=None):
                "input.dedup_window_seconds", minimum=0, maximum=5)
     _as_number(_get_path(inp, "event_jitter_seconds"),
                "input.event_jitter_seconds", minimum=0, maximum=1)
-    _require((dtb > initrd_end and dtb > kernel),
+    _require((memory_values["dtb"] > memory_values["initrd_end"]
+              and memory_values["dtb"] > memory_values["kernel"]),
              "memory_order:dtb_above_initrd")
 
+
+def _validate_audio_section(doc):
     audio = _get_path(doc, "audio")
     _as_mapping(audio, "audio")
     _as_str(_get_path(audio, "source_name"), "audio.source_name")
@@ -567,7 +581,8 @@ def validate_profile(doc, source=None):
         _as_mapping(item, path)
         name = _as_str(_get_path(item, "name"), path + ".name")
         _as_str(_get_path(item, "value"), path + ".value")
-        _require(name not in control_names, "duplicate_audio_control:" + name)
+        _require(name not in control_names,
+                 "duplicate_audio_control:" + name)
         control_names.add(name)
     for key, nonempty in (
             ("speaker_guard_controls", False),
@@ -595,6 +610,50 @@ def validate_profile(doc, source=None):
     _as_number(_get_path(audio, "fifo_wait_s"), "audio.fifo_wait_s",
                minimum=0, maximum=3600)
 
+
+def _validate_thermal_tiers(dyn, tiers):
+    for tier_name, tier_cfg in tiers.items():
+        path = "thermal.dynfreq.tiers." + str(tier_name)
+        _as_mapping(tier_cfg, path)
+        cpu = _as_mapping(_get_path(tier_cfg, "cpu"), path + ".cpu")
+        _require(bool(cpu), "empty_mapping:" + path + ".cpu")
+        for policy, cap in cpu.items():
+            _as_int(cap, path + ".cpu." + str(policy), minimum=1)
+        _as_str(_get_path(tier_cfg, "governor"), path + ".governor")
+        gpu = _as_mapping(_get_path(tier_cfg, "gpu"), path + ".gpu")
+        _as_int(_get_path(gpu, "level"), path + ".gpu.level", minimum=0)
+        _as_int(_get_path(gpu, "freq_hz"), path + ".gpu.freq_hz",
+                minimum=1)
+        _as_int(_get_path(gpu, "mhz"), path + ".gpu.mhz", minimum=1)
+
+
+def _validate_thermal_dynfreq(dyn):
+    _as_str(_get_path(dyn, "safe_tier"), "thermal.dynfreq.safe_tier")
+    tiers = _as_mapping(_get_path(dyn, "tiers"), "thermal.dynfreq.tiers")
+    _require(bool(tiers), "empty_mapping:thermal.dynfreq.tiers")
+    _require(_get_path(dyn, "safe_tier") in tiers,
+             "missing_safe_tier:thermal.dynfreq")
+    _validate_thermal_tiers(dyn, tiers)
+    limits = _as_mapping(_get_path(dyn, "limits"),
+                         "thermal.dynfreq.limits")
+    for key, value in limits.items():
+        _as_number(value, "thermal.dynfreq.limits." + str(key),
+                   minimum=0, maximum=1000)
+    experiments = _get_path(dyn, "experiments")
+    _as_mapping(experiments, "thermal.dynfreq.experiments")
+    _as_number(_get_path(dyn, "max_lease_seconds"),
+               "thermal.dynfreq.max_lease_seconds", minimum=1, maximum=3600)
+    _as_number(_get_path(dyn, "telemetry_stale_s"),
+               "thermal.dynfreq.telemetry_stale_s", minimum=0.1, maximum=60)
+    _as_int(_get_path(dyn, "readback_poll_attempts"),
+            "thermal.dynfreq.readback_poll_attempts", minimum=1,
+            maximum=100)
+    _as_number(_get_path(dyn, "readback_poll_delay_s"),
+               "thermal.dynfreq.readback_poll_delay_s", minimum=0,
+               maximum=5)
+
+
+def _validate_thermal_section(doc):
     thermal = _get_path(doc, "thermal")
     _as_mapping(thermal, "thermal")
     warning = _as_number(_get_path(thermal, "warning_c"),
@@ -613,41 +672,10 @@ def validate_profile(doc, source=None):
             "thermal.critical_debounce_scans", minimum=1)
     dyn = _get_path(thermal, "dynfreq")
     _as_mapping(dyn, "thermal.dynfreq")
-    _as_str(_get_path(dyn, "safe_tier"), "thermal.dynfreq.safe_tier")
-    tiers = _as_mapping(_get_path(dyn, "tiers"), "thermal.dynfreq.tiers")
-    _require(bool(tiers), "empty_mapping:thermal.dynfreq.tiers")
-    _require(_get_path(dyn, "safe_tier") in tiers,
-             "missing_safe_tier:thermal.dynfreq")
-    for tier_name, tier_cfg in tiers.items():
-        path = "thermal.dynfreq.tiers." + str(tier_name)
-        _as_mapping(tier_cfg, path)
-        cpu = _as_mapping(_get_path(tier_cfg, "cpu"), path + ".cpu")
-        _require(bool(cpu), "empty_mapping:" + path + ".cpu")
-        for policy, cap in cpu.items():
-            _as_int(cap, path + ".cpu." + str(policy), minimum=1)
-        _as_str(_get_path(tier_cfg, "governor"), path + ".governor")
-        gpu = _as_mapping(_get_path(tier_cfg, "gpu"), path + ".gpu")
-        _as_int(_get_path(gpu, "level"), path + ".gpu.level", minimum=0)
-        _as_int(_get_path(gpu, "freq_hz"), path + ".gpu.freq_hz",
-                minimum=1)
-        _as_int(_get_path(gpu, "mhz"), path + ".gpu.mhz", minimum=1)
-    limits = _as_mapping(_get_path(dyn, "limits"),
-                         "thermal.dynfreq.limits")
-    for key, value in limits.items():
-        _as_number(value, "thermal.dynfreq.limits." + str(key),
-                   minimum=0, maximum=1000)
-    experiments = _get_path(dyn, "experiments")
-    _as_mapping(experiments, "thermal.dynfreq.experiments")
-    _as_number(_get_path(dyn, "max_lease_seconds"),
-               "thermal.dynfreq.max_lease_seconds", minimum=1, maximum=3600)
-    _as_number(_get_path(dyn, "telemetry_stale_s"),
-               "thermal.dynfreq.telemetry_stale_s", minimum=0.1, maximum=60)
-    _as_int(_get_path(dyn, "readback_poll_attempts"),
-            "thermal.dynfreq.readback_poll_attempts", minimum=1, maximum=100)
-    _as_number(_get_path(dyn, "readback_poll_delay_s"),
-               "thermal.dynfreq.readback_poll_delay_s", minimum=0,
-               maximum=5)
+    _validate_thermal_dynfreq(dyn)
 
+
+def _validate_power_section(doc):
     power = _get_path(doc, "power")
     _as_mapping(power, "power")
     for key in ("runtime_dir", "powerkey_log", "backlight_path", "dpms_path",
@@ -670,27 +698,25 @@ def validate_profile(doc, source=None):
                "power.wake_suppress_seconds", minimum=0, maximum=60)
     _as_number(_get_path(power, "lock_stale_seconds"),
                "power.lock_stale_seconds", minimum=0.1, maximum=3600)
-    s2 = _as_mapping(_get_path(power, "s2idle"),
-                     "power.s2idle")
+    s2 = _as_mapping(_get_path(power, "s2idle"), "power.s2idle")
     for key in ("helper", "lock_dir", "udc_path", "usb_online_path"):
         _as_str(_get_path(s2, key), "power.s2idle." + key, pattern=PATH_RE)
     _as_str_list(_get_path(s2, "process_names"),
                  "power.s2idle.process_names", nonempty=True)
 
+
+def _validate_desktop_section(doc):
     desktop = _get_path(doc, "desktop")
     _as_mapping(desktop, "desktop")
     health = _as_mapping(_get_path(desktop, "health_check"),
                          "desktop.health_check")
-    _as_str(_get_path(health, "tool_name"),
-            "desktop.health_check.tool_name")
-    _as_str(_get_path(health, "pen_name"),
-            "desktop.health_check.pen_name")
+    _as_str(_get_path(health, "tool_name"), "desktop.health_check.tool_name")
+    _as_str(_get_path(health, "pen_name"), "desktop.health_check.pen_name")
     _as_str_list(_get_path(health, "processes"),
                  "desktop.health_check.processes", nonempty=True)
     _as_str_list(_get_path(health, "cpufreq_policies"),
                  "desktop.health_check.cpufreq_policies", nonempty=True)
-    _as_str(_get_path(health, "kgsl_base"),
-            "desktop.health_check.kgsl_base")
+    _as_str(_get_path(health, "kgsl_base"), "desktop.health_check.kgsl_base")
     _as_str(_get_path(health, "dynfreq_status_rel"),
             "desktop.health_check.dynfreq_status_rel")
     _as_int(_get_path(health, "json_limit_bytes"),
@@ -703,19 +729,18 @@ def validate_profile(doc, source=None):
             "desktop.pen_res_fix.target_name")
     _as_int(_get_path(pen_fix, "resolution"),
             "desktop.pen_res_fix.resolution", minimum=1, maximum=100000)
-    _as_str(_get_path(pen_fix, "tool_name"),
-            "desktop.pen_res_fix.tool_name")
+    _as_str(_get_path(pen_fix, "tool_name"), "desktop.pen_res_fix.tool_name")
     auto = _as_mapping(_get_path(desktop, "autobright"),
                        "desktop.autobright")
     _as_str_list(_get_path(auto, "ctl_candidates"),
                  "desktop.autobright.ctl_candidates", nonempty=True)
     _as_str(_get_path(auto, "env_override"),
             "desktop.autobright.env_override")
-    _as_str(_get_path(auto, "ctl_name"),
-            "desktop.autobright.ctl_name")
-    _as_str(_get_path(auto, "tool_name"),
-            "desktop.autobright.tool_name")
+    _as_str(_get_path(auto, "ctl_name"), "desktop.autobright.ctl_name")
+    _as_str(_get_path(auto, "tool_name"), "desktop.autobright.tool_name")
 
+
+def _validate_handoff_section(doc):
     handoff = _get_path(doc, "handoff")
     _as_mapping(handoff, "handoff")
     for key in ("return_reason_dir", "zram_state_dir", "pmsg_path",
@@ -729,17 +754,15 @@ def validate_profile(doc, source=None):
     _as_str_list(_get_path(handoff, "owned_services"),
                  "handoff.owned_services", nonempty=True)
 
-    orch = _get_path(doc, "orchestrator")
-    _as_mapping(orch, "orchestrator")
+
+def _validate_orchestrator_core(orch):
     _as_str(_get_path(orch, "state_root"), "orchestrator.state_root")
     _as_str(_get_path(orch, "run_marker_prefix"),
             "orchestrator.run_marker_prefix")
     _as_number(_get_path(orch, "approval_lifetime_s"),
-               "orchestrator.approval_lifetime_s", minimum=0.1,
-               maximum=3600)
+               "orchestrator.approval_lifetime_s", minimum=0.1, maximum=3600)
     _validate_timers(_get_path(orch, "timers"), "orchestrator.timers")
-    gate_policy = _as_mapping(_get_path(orch, "gates"),
-                              "orchestrator.gates")
+    gate_policy = _as_mapping(_get_path(orch, "gates"), "orchestrator.gates")
     _as_int(_get_path(gate_policy, "expected_tables_used"),
             "orchestrator.gates.expected_tables_used", minimum=1)
     _as_int(_get_path(gate_policy, "expected_published"),
@@ -752,8 +775,9 @@ def validate_profile(doc, source=None):
              "orchestrator.gates.require_entry_checks")
     _as_bool(_get_path(gate_policy, "require_same_boot"),
              "orchestrator.gates.require_same_boot")
-    pre = _as_mapping(_get_path(orch, "preflight"),
-                      "orchestrator.preflight")
+
+
+def _validate_orchestrator_preflight(pre):
     _as_str_list(_get_path(pre, "expected_models"),
                  "orchestrator.preflight.expected_models", nonempty=True)
     _as_str_list(_get_path(pre, "expected_devices"),
@@ -797,8 +821,9 @@ def validate_profile(doc, source=None):
     _as_str(_get_path(pre, "kgsl_runtime_path"),
             "orchestrator.preflight.kgsl_runtime_path")
 
-    storage = _as_mapping(_get_path(orch, "storage"),
-                          "orchestrator.storage")
+
+def _validate_orchestrator_storage(orch):
+    storage = _as_mapping(_get_path(orch, "storage"), "orchestrator.storage")
     for key in ("carrier_path", "descriptor_path", "partition_block",
                 "partition_sys", "guard_prefix", "descriptor_kind",
                 "package_member_prefix"):
@@ -816,8 +841,9 @@ def validate_profile(doc, source=None):
     _as_int(_get_path(storage, "max_fiemap_extents"),
             "orchestrator.storage.max_fiemap_extents", minimum=1)
 
-    initrd = _as_mapping(_get_path(orch, "initrd"),
-                         "orchestrator.initrd")
+
+def _validate_orchestrator_initrd(orch):
+    initrd = _as_mapping(_get_path(orch, "initrd"), "orchestrator.initrd")
     for key in ("max_compressed_bytes", "max_uncompressed_bytes"):
         _as_int(_get_path(initrd, key), "orchestrator.initrd." + key,
                 minimum=1)
@@ -832,8 +858,11 @@ def validate_profile(doc, source=None):
     _as_str(_get_path(initrd, "seed_filename"),
             "orchestrator.initrd.seed_filename")
 
+
+def _validate_orchestrator_kgsl(orch):
     kgsl = _as_mapping(_get_path(orch, "kgsl"), "orchestrator.kgsl")
-    _as_str(_get_path(kgsl, "ledger_module"), "orchestrator.kgsl.ledger_module")
+    _as_str(_get_path(kgsl, "ledger_module"),
+            "orchestrator.kgsl.ledger_module")
     _as_str(_get_path(kgsl, "ledger_proc"), "orchestrator.kgsl.ledger_proc")
     _as_str(_get_path(kgsl, "expected_kernel"),
             "orchestrator.kgsl.expected_kernel")
@@ -844,6 +873,20 @@ def validate_profile(doc, source=None):
     _as_str_list(_get_path(kgsl, "required_loaded_modules"),
                  "orchestrator.kgsl.required_loaded_modules", nonempty=True)
 
+
+def _validate_orchestrator_section(doc):
+    orch = _get_path(doc, "orchestrator")
+    _as_mapping(orch, "orchestrator")
+    _validate_orchestrator_core(orch)
+    pre = _as_mapping(_get_path(orch, "preflight"),
+                      "orchestrator.preflight")
+    _validate_orchestrator_preflight(pre)
+    _validate_orchestrator_storage(orch)
+    _validate_orchestrator_initrd(orch)
+    _validate_orchestrator_kgsl(orch)
+
+
+def _validate_bt8m_section(doc):
     bt = _get_path(doc, "bt8m")
     _as_mapping(bt, "bt8m")
     _as_str(_get_path(bt, "firmware_root"), "bt8m.firmware_root")
@@ -857,6 +900,22 @@ def validate_profile(doc, source=None):
             minimum=1)
     _as_int(_get_path(bt, "gate_baud"), "bt8m.gate_baud", minimum=1)
     _as_str(_get_path(bt, "staging_dir"), "bt8m.staging_dir")
+
+
+def validate_profile(doc, source=None):
+    """Validate a parsed profile document; return the same object on success."""
+    _validate_root_sections(doc, source)
+    _validate_device_section(doc)
+    memory_values = _validate_memory_section(doc)
+    _validate_dtb_section(doc)
+    _validate_input_section(doc, memory_values)
+    _validate_audio_section(doc)
+    _validate_thermal_section(doc)
+    _validate_power_section(doc)
+    _validate_desktop_section(doc)
+    _validate_handoff_section(doc)
+    _validate_orchestrator_section(doc)
+    _validate_bt8m_section(doc)
     return doc
 
 

@@ -68,7 +68,7 @@ python3 tools/initrd_builder/build_initrd_templates.py \
 | `--modules-dir DIR` | 将目录内普通文件复制到 `/lib/modules/`。 |
 | `--e2fsck PATH` | AArch64 ELF `e2fsck`，安装到 M3 模板的 `/sbin/e2fsck`。 |
 | `--m3-manifest PATH` | 将 JSON 对象注入为 `/m3-manifest.json`；未提供时 M3 模板不包含该文件。 |
-| `--storage-helpers-dir DIR` | 从 `DIR` 安装真实的 `m3-mount-existing.py`、`dm_linear_helper.py` 与 `verify_readback.py`。 |
+| `--storage-helpers-dir DIR` | 从 `DIR` 安装真实的 `m3-mount-existing.py`、`dm_linear_helper.py` 与 `verify_readback.py`（默认 `core/initrd/storage-helpers`）。 |
 | `--allow-stub` | 仅用于离线 CI/模板结构验证：生成合法 POSIX `sh` 占位、3 个最小合法 storage helper stub，以及幂等的 No-PC `/init` 分支包装，避免必须提供真实二进制。 |
 | `--dry-run` | 打印完整成员清单与预期路径，不写入任何文件。 |
 

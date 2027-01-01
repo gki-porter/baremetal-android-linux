@@ -19,6 +19,19 @@ import os
 import re
 import signal
 import sys
+try:
+    from core.diagnostics import log_diagnostic, record_diagnostic
+except ImportError:  # pragma: no cover - standalone layout
+    def record_diagnostic(sink, stage, op, exc=None, detail=None):
+        item = {'stage': stage, 'op': op,
+                'exc_type': type(exc).__name__ if exc is not None else 'None',
+                'detail': '' if detail is None else str(detail)[:160]}
+        if isinstance(sink, list):
+            sink.append(item)
+        return item
+
+    def log_diagnostic(stage, op, exc=None, detail=None, stream=None):
+        return record_diagnostic(None, stage, op, exc, detail)
 import threading
 import time
 
@@ -1747,6 +1760,270 @@ def _experiment_args_valid(args):
     return True, None
 
 
+def _experiment_arg_error_status(profile, lease, dry_run, arg_error):
+    return {
+        'schema': 1, 'tool': 'baremetal-dynfreq', 'mode': 'experiment',
+        'shadow': False, 'dry_run': dry_run, 'tier': TIER_SAFE,
+        'desired_tier': TIER_SAFE, 'reason': arg_error,
+        'rollback_reason': arg_error, 'profile': profile,
+        'experiment_profile': profile, 'lease_seconds': lease,
+        'lease_remaining_s': 0.0, 'lease_expired': False,
+        'caps': _caps_for(TIER_SAFE, cfg=SAFE_CONFIG),
+        'experiment': {'active': False, 'profile': profile,
+                       'lease_seconds': lease, 'remaining_s': 0.0,
+                       'expired': False, 'rollback_reason': arg_error},
+        'applied': None, 'transitions': [],
+    }
+
+
+def _experiment_safe_branch(root, status_path, args, lease, dry_run):
+    if not dry_run:
+        _remove_lease(_lease_path(root))
+    controller = DynfreqController(
+        root, low_load_threshold=args.low_load_seconds)
+    sample = controller.sample(dt_s=0.0, carry_from_previous=False)
+    evaluation = controller.evaluate(sample)
+    applied = apply_caps(root, TIER_SAFE, SAFE_CONFIG, dry_run=dry_run)
+    reason = 'EXPERIMENT_SAFE_REQUESTED'
+    experiment = {'active': False, 'profile': 'safe',
+                  'lease_seconds': lease, 'remaining_s': 0.0,
+                  'expired': False, 'rollback_reason': reason}
+    status = _build_status(
+        sample, evaluation, TIER_SAFE, TIER_SAFE, reason, applied,
+        'experiment', dry_run,
+        [{'tier': TIER_SAFE, 'reason': reason}], args,
+        caps_cfg=SAFE_CONFIG, experiment=experiment)
+    if not dry_run:
+        _atomic_write_json(status_path, status)
+    _print_status(status)
+    return 0
+
+
+def _experiment_refusal_branch(root, status_path, args, profile, lease,
+                               dry_run, controller, baseline_sample,
+                               reason, experiment_extra=None, extra=None):
+    applied = apply_caps(root, TIER_SAFE, SAFE_CONFIG, dry_run=dry_run)
+    evaluation = controller.evaluate(baseline_sample)
+    experiment = {'active': False, 'profile': profile,
+                  'lease_seconds': lease, 'remaining_s': 0.0,
+                  'expired': False, 'rollback_reason': reason,
+                  'refused': True}
+    if experiment_extra:
+        experiment.update(experiment_extra)
+    kwargs = {}
+    if extra is not None:
+        kwargs['extra'] = extra
+    status = _build_status(
+        baseline_sample, evaluation, TIER_SAFE, TIER_SAFE, reason,
+        applied, 'experiment', dry_run,
+        [{'tier': TIER_SAFE, 'reason': reason}], args,
+        caps_cfg=SAFE_CONFIG, experiment=experiment, **kwargs)
+    if not dry_run:
+        _atomic_write_json(status_path, status)
+    _print_status(status)
+    return 1
+
+
+def _experiment_dry_branch(root, status_path, args, profile, lease,
+                           controller, baseline_sample, active_tier, cfg):
+    applied = apply_caps(root, active_tier, cfg, dry_run=True)
+    evaluation = controller.evaluate(baseline_sample)
+    experiment = {'active': True, 'profile': profile,
+                  'lease_seconds': lease, 'remaining_s': lease,
+                  'expired': False, 'rollback_reason': None,
+                  'dry_run': True}
+    status = _build_status(
+        baseline_sample, evaluation, active_tier, active_tier,
+        'EXPERIMENT_DRY_RUN', applied, 'experiment', True,
+        [{'tier': active_tier, 'reason': 'EXPERIMENT_DRY_RUN'}],
+        args, caps_cfg=cfg, experiment=experiment)
+    _print_status(status)
+    return 0
+
+
+def _experiment_apply_or_fallback(root, status_path, args, profile, lease,
+                                  controller, baseline_sample, active_tier,
+                                  cfg):
+    applied = apply_caps(root, active_tier, cfg)
+    if applied.get('ok'):
+        return applied
+    fallback = apply_caps(root, TIER_SAFE, SAFE_CONFIG)
+    evaluation = controller.evaluate(baseline_sample)
+    reason = 'APPLY_FAILED_FALLBACK_SAFE'
+    experiment = {'active': False, 'profile': profile,
+                  'lease_seconds': lease, 'remaining_s': 0.0,
+                  'expired': False, 'rollback_reason': reason,
+                  'attempt_errors': applied.get('errors', [])}
+    status = _build_status(
+        baseline_sample, evaluation, TIER_SAFE, TIER_SAFE, reason,
+        fallback, 'experiment', False,
+        [{'tier': TIER_SAFE, 'reason': reason}], args,
+        caps_cfg=SAFE_CONFIG, experiment=experiment,
+        extra={'attempt_errors': applied.get('errors', [])})
+    _atomic_write_json(status_path, status)
+    _print_status(status)
+    return None
+
+
+def _install_signal_handlers(handler):
+    old_handlers = {}
+    for name in ('SIGTERM', 'SIGINT'):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            old_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, handler)
+        except (ValueError, OSError):
+            pass
+    return old_handlers
+
+
+def _restore_signal_handlers(old_handlers):
+    for sig, old in old_handlers.items():
+        try:
+            signal.signal(sig, old)
+        except (ValueError, OSError):
+            pass
+
+
+def _experiment_start_lease_state(status_path, args, profile, lease,
+                                  active_tier, cfg, started, deadline,
+                                  controller, baseline_sample, applied,
+                                  transitions):
+    transitions.append({'tier': active_tier,
+                        'reason': 'EXPERIMENT_LEASE_ACTIVE'})
+    evaluation = controller.evaluate(baseline_sample)
+    experiment = {
+        'active': True, 'profile': profile,
+        'lease_seconds': lease,
+        'started_at_monotonic': round(started, 6),
+        'expires_at_monotonic': round(deadline, 6),
+        'remaining_s': round(max(0.0, deadline - started), 3),
+        'expired': False, 'rollback_reason': None,
+    }
+    active_status = _build_status(
+        baseline_sample, evaluation, active_tier, active_tier,
+        'EXPERIMENT_LEASE_ACTIVE', applied, 'experiment', False,
+        transitions, args, caps_cfg=cfg, experiment=experiment)
+    _atomic_write_json(status_path, active_status)
+    _print_status(active_status)
+    return {
+        'last_sample': baseline_sample, 'last_eval': evaluation,
+        'experiment': experiment, 'transitions': transitions,
+        'last_valid': started,
+        'stale_limit': max(TELEMETRY_STALE_S, args.interval * 3.0),
+        'diagnostics': [],
+    }
+
+
+def _experiment_take_sample(controller, sample_fn, now, started):
+    if sample_fn is not None:
+        return sample_fn()
+    return controller.sample(
+        dt_s=max(0.0, min(now - started, 60.0)),
+        carry_from_previous=False)
+
+
+def _experiment_core_valid(sample):
+    return bool(
+        sample.get('battery_present')
+        and sample.get('thermal_ok')
+        and sample.get('cpu_temp_c') is not None
+        and sample.get('gpu_temp_c') is not None
+        and sample.get('gpufaults_vec') is not None
+        and sample.get('bcl_value') is not None)
+
+
+def _experiment_stop_reason(stop):
+    sig = stop['signal']
+    return ('SIGNAL_SIGTERM'
+            if sig == getattr(signal, 'SIGTERM', None)
+            else 'SIGNAL_SIGINT'
+            if sig == getattr(signal, 'SIGINT', None)
+            else 'SIGNAL_%s' % sig)
+
+
+def _experiment_monitor(controller, sample_fn, stop, clock, sleep,
+                        started, deadline, baseline_vec, baseline_irq,
+                        cfg, args, active_tier, status_path, state):
+    state_transitions = state['transitions']
+    experiment = state['experiment']
+    last_valid = state['last_valid']
+    stale_limit = state['stale_limit']
+    reason = None
+    while True:
+        now = clock()
+        if stop['signal'] is not None:
+            reason = _experiment_stop_reason(stop)
+            break
+        if now >= deadline:
+            reason = 'LEASE_EXPIRED'
+            break
+        try:
+            sample = _experiment_take_sample(
+                controller, sample_fn, now, started)
+        except Exception as exc:  # noqa: BLE001 - watchdog rollback
+            record_diagnostic(state['diagnostics'], 'dynfreq_experiment',
+                              'sample', exc)
+            reason = 'EXCEPTION_' + type(exc).__name__
+            break
+        state['last_sample'] = sample
+        state['last_eval'] = controller.evaluate(sample)
+        verdict = _experiment_watchdog(
+            sample, baseline_vec, baseline_irq, cfg)
+        if verdict is not None:
+            reason = verdict
+            break
+        if _experiment_core_valid(sample):
+            last_valid = now
+        elif clock() - last_valid >= stale_limit:
+            reason = 'TELEMETRY_STALE'
+            break
+        experiment['remaining_s'] = round(
+            max(0.0, deadline - clock()), 3)
+        active_status = _build_status(
+            sample, state['last_eval'], active_tier, active_tier,
+            'EXPERIMENT_LEASE_ACTIVE',
+            {'tier': active_tier, 'ok': True, 'applied': True,
+             'dry_run': False}, 'experiment', False,
+            state_transitions, args, caps_cfg=cfg, experiment=experiment)
+        _atomic_write_json(status_path, active_status)
+        poll_s = min(max(0.05, args.interval), 0.2)
+        delay = min(poll_s, max(0.0, deadline - clock()))
+        if delay > 0:
+            sleep(delay)
+    state['last_valid'] = last_valid
+    return reason
+
+
+def _experiment_finish(root, status_path, args, reason, state):
+    experiment = state['experiment']
+    transitions = state['transitions']
+    if reason is None:
+        reason = 'LEASE_EXPIRED'
+    try:
+        rollback = apply_caps(root, TIER_SAFE, SAFE_CONFIG)
+    except Exception as exc:  # noqa: BLE001
+        record_diagnostic(state['diagnostics'], 'dynfreq_experiment',
+                          'rollback', exc)
+        rollback = {'tier': TIER_SAFE, 'ok': False, 'applied': False,
+                    'dry_run': False, 'writes': [], 'readback': {},
+                    'errors': [{'error': type(exc).__name__}]}
+    transitions.append({'tier': TIER_SAFE, 'reason': reason})
+    experiment.update(
+        active=False, expired=(reason == 'LEASE_EXPIRED'),
+        rollback_reason=reason, remaining_s=0.0)
+    final_status = _build_status(
+        state['last_sample'], state['last_eval'], TIER_SAFE, TIER_SAFE,
+        reason, rollback, 'experiment', False, transitions, args,
+        caps_cfg=SAFE_CONFIG, experiment=experiment)
+    if state['diagnostics']:
+        final_status['diagnostics'] = list(state['diagnostics'])
+    _atomic_write_json(status_path, final_status)
+    _print_status(final_status)
+
+
 def run_experiment(root, status_path, args, *, clock=time.monotonic,
                    sleep=time.sleep, sample_fn=None):
     profile = args.experiment
@@ -1754,100 +2031,38 @@ def run_experiment(root, status_path, args, *, clock=time.monotonic,
     dry_run = bool(args.dry_run)
     valid, arg_error = _experiment_args_valid(args)
     if not valid:
-        status = {
-            'schema': 1, 'tool': 'baremetal-dynfreq', 'mode': 'experiment',
-            'shadow': False, 'dry_run': dry_run, 'tier': TIER_SAFE,
-            'desired_tier': TIER_SAFE, 'reason': arg_error,
-            'rollback_reason': arg_error, 'profile': profile,
-            'experiment_profile': profile, 'lease_seconds': lease,
-            'lease_remaining_s': 0.0, 'lease_expired': False,
-            'caps': _caps_for(TIER_SAFE, cfg=SAFE_CONFIG),
-            'experiment': {'active': False, 'profile': profile,
-                           'lease_seconds': lease, 'remaining_s': 0.0,
-                           'expired': False, 'rollback_reason': arg_error},
-            'applied': None, 'transitions': [],
-        }
+        status = _experiment_arg_error_status(
+            profile, lease, dry_run, arg_error)
         _print_status(status)
         return 2
     if profile == 'safe':
-        if not dry_run:
-            _remove_lease(_lease_path(root))
-        controller = DynfreqController(root,
-                                       low_load_threshold=args.low_load_seconds)
-        sample = controller.sample(dt_s=0.0, carry_from_previous=False)
-        evaluation = controller.evaluate(sample)
-        applied = apply_caps(root, TIER_SAFE, SAFE_CONFIG, dry_run=dry_run)
-        reason = 'EXPERIMENT_SAFE_REQUESTED'
-        experiment = {'active': False, 'profile': 'safe',
-                      'lease_seconds': lease, 'remaining_s': 0.0,
-                      'expired': False, 'rollback_reason': reason}
-        status = _build_status(
-            sample, evaluation, TIER_SAFE, TIER_SAFE, reason, applied,
-            'experiment', dry_run,
-            [{'tier': TIER_SAFE, 'reason': reason}], args,
-            caps_cfg=SAFE_CONFIG, experiment=experiment)
-        if not dry_run:
-            _atomic_write_json(status_path, status)
-        _print_status(status)
-        return 0
+        return _experiment_safe_branch(root, status_path, args, lease,
+                                       dry_run)
     controller = DynfreqController(root,
                                    low_load_threshold=args.low_load_seconds)
     if sample_fn is not None:
         baseline_sample = sample_fn()
     else:
-        baseline_sample = controller.sample(dt_s=0.0, carry_from_previous=False)
+        baseline_sample = controller.sample(
+            dt_s=0.0, carry_from_previous=False)
     refusal = _experiment_refusal_reason(baseline_sample)
     if refusal is not None:
-        applied = apply_caps(root, TIER_SAFE, SAFE_CONFIG, dry_run=dry_run)
-        evaluation = controller.evaluate(baseline_sample)
-        experiment = {'active': False, 'profile': profile,
-                      'lease_seconds': lease, 'remaining_s': 0.0,
-                      'expired': False, 'rollback_reason': refusal,
-                      'refused': True}
-        status = _build_status(
-            baseline_sample, evaluation, TIER_SAFE, TIER_SAFE, refusal,
-            applied, 'experiment', dry_run,
-            [{'tier': TIER_SAFE, 'reason': refusal}], args,
-            caps_cfg=SAFE_CONFIG, experiment=experiment)
-        if not dry_run:
-            _atomic_write_json(status_path, status)
-        _print_status(status)
-        return 1
+        return _experiment_refusal_branch(
+            root, status_path, args, profile, lease, dry_run,
+            controller, baseline_sample, refusal)
     opp_errors, opp_tables = validate_profile_opp(root, profile)
     if opp_errors:
-        applied = apply_caps(root, TIER_SAFE, SAFE_CONFIG, dry_run=dry_run)
-        evaluation = controller.evaluate(baseline_sample)
-        reason = 'OPP_VALIDATION_FAILED'
-        experiment = {'active': False, 'profile': profile,
-                      'lease_seconds': lease, 'remaining_s': 0.0,
-                      'expired': False, 'rollback_reason': reason,
-                      'refused': True, 'opp_errors': opp_errors}
-        status = _build_status(
-            baseline_sample, evaluation, TIER_SAFE, TIER_SAFE, reason,
-            applied, 'experiment', dry_run,
-            [{'tier': TIER_SAFE, 'reason': reason}], args,
-            caps_cfg=SAFE_CONFIG, experiment=experiment,
+        return _experiment_refusal_branch(
+            root, status_path, args, profile, lease, dry_run,
+            controller, baseline_sample, 'OPP_VALIDATION_FAILED',
+            experiment_extra={'opp_errors': opp_errors},
             extra={'opp_errors': opp_errors})
-        if not dry_run:
-            _atomic_write_json(status_path, status)
-        _print_status(status)
-        return 1
     cfg = EXPERIMENT_PROFILES[profile]
     active_tier = profile
     if dry_run:
-        applied = apply_caps(root, active_tier, cfg, dry_run=True)
-        evaluation = controller.evaluate(baseline_sample)
-        experiment = {'active': True, 'profile': profile,
-                      'lease_seconds': lease, 'remaining_s': lease,
-                      'expired': False, 'rollback_reason': None,
-                      'dry_run': True}
-        status = _build_status(
-            baseline_sample, evaluation, active_tier, active_tier,
-            'EXPERIMENT_DRY_RUN', applied, 'experiment', True,
-            [{'tier': active_tier, 'reason': 'EXPERIMENT_DRY_RUN'}],
-            args, caps_cfg=cfg, experiment=experiment)
-        _print_status(status)
-        return 0
+        return _experiment_dry_branch(
+            root, status_path, args, profile, lease, controller,
+            baseline_sample, active_tier, cfg)
     baseline_vec = baseline_sample.get('gpufaults_vec')
     baseline_irq = baseline_sample.get('bcl_irq_counts')
     started = clock()
@@ -1855,21 +2070,9 @@ def run_experiment(root, status_path, args, *, clock=time.monotonic,
     lease_path = _lease_path(root)
     lease_record = _lease_record(profile, lease, started, deadline)
     if not _write_lease(root, lease_record):
-        applied = apply_caps(root, TIER_SAFE, SAFE_CONFIG)
-        evaluation = controller.evaluate(baseline_sample)
-        reason = 'LEASE_WRITE_FAILED'
-        experiment = {'active': False, 'profile': profile,
-                      'lease_seconds': lease, 'remaining_s': 0.0,
-                      'expired': False, 'rollback_reason': reason,
-                      'refused': True}
-        status = _build_status(
-            baseline_sample, evaluation, TIER_SAFE, TIER_SAFE, reason,
-            applied, 'experiment', False,
-            [{'tier': TIER_SAFE, 'reason': reason}], args,
-            caps_cfg=SAFE_CONFIG, experiment=experiment)
-        _atomic_write_json(status_path, status)
-        _print_status(status)
-        return 1
+        return _experiment_refusal_branch(
+            root, status_path, args, profile, lease, dry_run,
+            controller, baseline_sample, 'LEASE_WRITE_FAILED')
     stop = {'signal': None}
     old_handlers = {}
 
@@ -1877,146 +2080,250 @@ def run_experiment(root, status_path, args, *, clock=time.monotonic,
         stop['signal'] = signum
 
     try:
-        applied = apply_caps(root, active_tier, cfg)
-        if not applied.get('ok'):
-            fallback = apply_caps(root, TIER_SAFE, SAFE_CONFIG)
-            evaluation = controller.evaluate(baseline_sample)
-            reason = 'APPLY_FAILED_FALLBACK_SAFE'
-            experiment = {'active': False, 'profile': profile,
-                          'lease_seconds': lease, 'remaining_s': 0.0,
-                          'expired': False, 'rollback_reason': reason,
-                          'attempt_errors': applied.get('errors', [])}
-            status = _build_status(
-                baseline_sample, evaluation, TIER_SAFE, TIER_SAFE, reason,
-                fallback, 'experiment', False,
-                [{'tier': TIER_SAFE, 'reason': reason}], args,
-                caps_cfg=SAFE_CONFIG, experiment=experiment,
-                extra={'attempt_errors': applied.get('errors', [])})
-            _atomic_write_json(status_path, status)
-            _print_status(status)
+        applied = _experiment_apply_or_fallback(
+            root, status_path, args, profile, lease, controller,
+            baseline_sample, active_tier, cfg)
+        if applied is None:
             return 1
-        for name in ('SIGTERM', 'SIGINT'):
-            sig = getattr(signal, name, None)
-            if sig is None:
-                continue
-            try:
-                old_handlers[sig] = signal.getsignal(sig)
-                signal.signal(sig, _handler)
-            except (ValueError, OSError):
-                pass
-        last_valid = started
-        stale_limit = max(TELEMETRY_STALE_S, args.interval * 3.0)
-        transitions = [{'tier': active_tier,
-                        'reason': 'EXPERIMENT_LEASE_ACTIVE'}]
-        evaluation = controller.evaluate(baseline_sample)
-        experiment = {'active': True, 'profile': profile,
-                      'lease_seconds': lease,
-                      'started_at_monotonic': round(started, 6),
-                      'expires_at_monotonic': round(deadline, 6),
-                      'remaining_s': round(max(0.0, deadline - started), 3),
-                      'expired': False, 'rollback_reason': None}
-        active_status = _build_status(
-            baseline_sample, evaluation, active_tier, active_tier,
-            'EXPERIMENT_LEASE_ACTIVE', applied, 'experiment', False,
-            transitions, args, caps_cfg=cfg, experiment=experiment)
-        _atomic_write_json(status_path, active_status)
-        _print_status(active_status)
+        old_handlers = _install_signal_handlers(_handler)
+        transitions = []
+        state = _experiment_start_lease_state(
+            status_path, args, profile, lease, active_tier, cfg,
+            started, deadline, controller, baseline_sample, applied,
+            transitions)
         reason = None
-        last_sample = baseline_sample
-        last_eval = evaluation
         try:
-            while True:
-                now = clock()
-                if stop['signal'] is not None:
-                    sig = stop['signal']
-                    reason = ('SIGNAL_SIGTERM'
-                              if sig == getattr(signal, 'SIGTERM', None)
-                              else 'SIGNAL_SIGINT'
-                              if sig == getattr(signal, 'SIGINT', None)
-                              else 'SIGNAL_%s' % sig)
-                    break
-                if now >= deadline:
-                    reason = 'LEASE_EXPIRED'
-                    break
-                try:
-                    if sample_fn is not None:
-                        sample = sample_fn()
-                    else:
-                        sample = controller.sample(
-                            dt_s=max(0.0, min(now - started, 60.0)),
-                            carry_from_previous=False)
-                except Exception as exc:  # noqa: BLE001 - watchdog rollback
-                    reason = 'EXCEPTION_' + type(exc).__name__
-                    break
-                last_sample = sample
-                last_eval = controller.evaluate(sample)
-                verdict = _experiment_watchdog(
-                    sample, baseline_vec, baseline_irq, cfg)
-                if verdict is not None:
-                    reason = verdict
-                    break
-                core_valid = bool(
-                    sample.get('battery_present') and
-                    sample.get('thermal_ok') and
-                    sample.get('cpu_temp_c') is not None and
-                    sample.get('gpu_temp_c') is not None and
-                    sample.get('gpufaults_vec') is not None and
-                    sample.get('bcl_value') is not None)
-                if core_valid:
-                    last_valid = now
-                elif clock() - last_valid >= stale_limit:
-                    reason = 'TELEMETRY_STALE'
-                    break
-                experiment['remaining_s'] = round(
-                    max(0.0, deadline - clock()), 3)
-                active_status = _build_status(
-                    sample, last_eval, active_tier, active_tier,
-                    'EXPERIMENT_LEASE_ACTIVE',
-                    {'tier': active_tier, 'ok': True, 'applied': True,
-                     'dry_run': False}, 'experiment', False,
-                    transitions, args, caps_cfg=cfg, experiment=experiment)
-                _atomic_write_json(status_path, active_status)
-                poll_s = min(max(0.05, args.interval), 0.2)
-                delay = min(poll_s, max(0.0, deadline - clock()))
-                if delay > 0:
-                    sleep(delay)
+            reason = _experiment_monitor(
+                controller, sample_fn, stop, clock, sleep, started,
+                deadline, baseline_vec, baseline_irq, cfg, args,
+                active_tier, status_path, state)
         except BaseException as exc:  # noqa: BLE001 - always roll back SAFE
+            record_diagnostic(state['diagnostics'], 'dynfreq_experiment',
+                              'monitor', exc)
             if isinstance(exc, KeyboardInterrupt):
                 reason = 'SIGNAL_SIGINT'
             else:
                 reason = 'EXCEPTION_' + type(exc).__name__
         finally:
-            if reason is None:
-                reason = 'LEASE_EXPIRED'
-            try:
-                rollback = apply_caps(root, TIER_SAFE, SAFE_CONFIG)
-            except Exception as exc:  # noqa: BLE001
-                rollback = {'tier': TIER_SAFE, 'ok': False, 'applied': False,
-                            'dry_run': False, 'writes': [], 'readback': {},
-                            'errors': [{'error': type(exc).__name__}]}
-            transitions.append({'tier': TIER_SAFE, 'reason': reason})
-            experiment.update(
-                active=False, expired=(reason == 'LEASE_EXPIRED'),
-                rollback_reason=reason, remaining_s=0.0)
-            final_status = _build_status(
-                last_sample, last_eval, TIER_SAFE, TIER_SAFE, reason,
-                rollback, 'experiment', False, transitions, args,
-                caps_cfg=SAFE_CONFIG, experiment=experiment)
-            _atomic_write_json(status_path, final_status)
-            _print_status(final_status)
-            for sig, old in old_handlers.items():
-                try:
-                    signal.signal(sig, old)
-                except (ValueError, OSError):
-                    pass
+            _experiment_finish(root, status_path, args, reason, state)
+            _restore_signal_handlers(old_handlers)
         return 0
     finally:
         _remove_lease(lease_path)
-        for sig, old in old_handlers.items():
-            try:
-                signal.signal(sig, old)
-            except (ValueError, OSError):
-                pass
+        _restore_signal_handlers(old_handlers)
+
+
+def _daemon_current_lease(root, clock, dry_run):
+    return _active_lease(root, clock(), cleanup=not dry_run)
+
+
+def _daemon_yield_applied(dry_run):
+    return {
+        'tier': TIER_SAFE, 'ok': True, 'applied': False,
+        'dry_run': bool(dry_run), 'writes': [], 'readback': {},
+        'errors': [], 'yielded_to_lease': True,
+    }
+
+
+def _daemon_extra(lease):
+    extra = {'daemon_yielded_to_lease': lease is not None}
+    if lease is not None:
+        extra['lease_owner'] = _lease_summary(lease)
+    return extra
+
+
+def _evaluation_reason(evaluation):
+    proposed = evaluation.get('proposed_tier', TIER_SAFE)
+    reason = evaluation['reason']
+    if evaluation.get('hard_faults'):
+        reason = evaluation['hard_faults'][0]
+    elif proposed == TIER_SAFE:
+        reason = 'SHADOW_SAFE_DEFAULT'
+    return reason
+
+
+def _daemon_thermal_extra(thermal_active, extra, transition):
+    extra['thermal_active'] = bool(thermal_active)
+    extra['thermal_tier'] = (TIER_THERMAL if thermal_active
+                             else TIER_SAFE)
+    extra['thermal_transition'] = transition
+    extra['thermal_thresholds'] = {
+        'step_down_cpu_c': THERMAL_STEP_DOWN_CPU_C,
+        'step_down_gpu_c': THERMAL_STEP_DOWN_GPU_C,
+        'recover_cpu_c': THERMAL_RECOVER_CPU_C,
+        'recover_gpu_c': THERMAL_RECOVER_GPU_C,
+    }
+    return extra
+
+
+def _daemon_startup(root, status_path, args, dry_run, controller, clock,
+                    transitions):
+    thermal_active = False
+    if dry_run:
+        return None, thermal_active
+    startup_lease = _daemon_current_lease(root, clock, dry_run)
+    sample = controller.sample(dt_s=0.0, carry_from_previous=False)
+    evaluation = controller.evaluate(sample)
+    if startup_lease is not None:
+        reason = _evaluation_reason(evaluation)
+        startup_applied = _daemon_yield_applied(dry_run)
+        startup_tier = TIER_SAFE
+        startup_cfg = SAFE_CONFIG
+        startup_transition = 'LEASE_YIELD'
+    else:
+        thermal_active, startup_transition = thermal_step_decision(
+            False, sample)
+        startup_tier = TIER_THERMAL if thermal_active else TIER_SAFE
+        startup_cfg = TIER_CONFIG[startup_tier]
+        reason = ('THERMAL_STEP_DOWN' if thermal_active
+                  else 'STARTUP_SAFE')
+        startup_applied = apply_tier(root, startup_tier)
+        if not startup_applied.get('ok'):
+            reason = ('APPLY_THERMAL_FAILED' if thermal_active
+                      else 'APPLY_SAFE_FAILED')
+    startup_status = _build_status(
+        sample, evaluation, startup_tier, startup_tier, reason,
+        startup_applied, 'shadow', False,
+        [{'tier': startup_tier, 'reason': reason}], args,
+        caps_cfg=startup_cfg,
+        extra=_daemon_thermal_extra(
+            thermal_active, _daemon_extra(startup_lease),
+            startup_transition))
+    _atomic_write_json(status_path, startup_status)
+    transitions.append({'tier': startup_tier, 'reason': reason})
+    return startup_status, thermal_active
+
+
+def _daemon_cycle_status(root, status_path, args, dry_run, controller,
+                        clock, transitions, thermal_active, lease, sample,
+                        evaluation):
+    thermal_active, thermal_transition = thermal_step_decision(
+        thermal_active, sample)
+    base_tier = TIER_THERMAL if thermal_active else TIER_SAFE
+    actual_tier = base_tier
+    desired_tier = base_tier
+    reason = _evaluation_reason(evaluation)
+    if thermal_active:
+        reason = 'THERMAL_COOL_ACTIVE'
+    elif thermal_transition == 'THERMAL_RECOVER_SAFE':
+        reason = 'THERMAL_RECOVER_SAFE'
+    if lease is not None:
+        actual_tier = TIER_SAFE
+        desired_tier = TIER_SAFE
+        applied = _daemon_yield_applied(dry_run)
+        if not transitions or transitions[-1].get('reason') != reason:
+            transitions.append({'tier': actual_tier, 'reason': reason})
+        status = _build_status(
+            sample, evaluation, actual_tier, desired_tier, reason,
+            applied, 'shadow', bool(dry_run), transitions, args,
+            caps_cfg=SAFE_CONFIG,
+            extra=_daemon_thermal_extra(
+                thermal_active, _daemon_extra(lease),
+                thermal_transition))
+        if dry_run:
+            _print_status(status)
+        else:
+            _atomic_write_json(status_path, status)
+        return thermal_active, status
+    if dry_run:
+        applied = apply_tier(root, actual_tier, dry_run=True)
+        if (not transitions
+                or transitions[-1].get('tier') != actual_tier
+                or transitions[-1].get('reason') != reason):
+            transitions.append({'tier': actual_tier, 'reason': reason})
+        status = _build_status(
+            sample, evaluation, actual_tier, desired_tier, reason,
+            applied, 'shadow', True, transitions, args,
+            caps_cfg=TIER_CONFIG[actual_tier],
+            extra=_daemon_thermal_extra(
+                thermal_active, _daemon_extra(None), thermal_transition))
+        _print_status(status)
+        return thermal_active, status
+    applied = apply_tier(root, actual_tier)
+    actual_reason = reason
+    if not applied.get('ok'):
+        actual_reason = ('APPLY_THERMAL_FAILED'
+                         if actual_tier == TIER_THERMAL
+                         else 'APPLY_SAFE_FAILED')
+    if (not transitions
+            or transitions[-1].get('tier') != actual_tier
+            or transitions[-1].get('reason') != actual_reason):
+        transitions.append({'tier': actual_tier,
+                            'reason': actual_reason})
+    status = _build_status(
+        sample, evaluation, actual_tier, desired_tier,
+        actual_reason, applied, 'shadow', False, transitions,
+        args, caps_cfg=TIER_CONFIG[actual_tier],
+        extra=_daemon_thermal_extra(
+            thermal_active, _daemon_extra(None), thermal_transition))
+    _atomic_write_json(status_path, status)
+    return thermal_active, status
+
+
+def _daemon_loop(root, status_path, args, dry_run, controller, clock,
+                 stop_event, transitions, thermal_active, last_status):
+    previous_time = None
+    cycles = 0
+    while not stop_event.is_set():
+        now_mono = clock()
+        if previous_time is None:
+            dt_s = 0.0
+        else:
+            dt_s = max(0.0, min(now_mono - previous_time, 60.0))
+        previous_time = now_mono
+        lease = _daemon_current_lease(root, clock, dry_run)
+        sample = controller.sample(dt_s=dt_s, carry_from_previous=False)
+        evaluation = controller.evaluate(sample)
+        thermal_active, status = _daemon_cycle_status(
+            root, status_path, args, dry_run, controller, clock,
+            transitions, thermal_active, lease, sample, evaluation)
+        last_status = status
+        cycles += 1
+        if args.cycles and cycles >= args.cycles:
+            break
+        if stop_event.wait(args.interval):
+            break
+    return last_status, thermal_active
+
+
+def _daemon_write_final(root, status_path, args, dry_run, clock,
+                        transitions, last_status, exit_reason):
+    final_lease = _daemon_current_lease(root, clock, dry_run)
+    if final_lease is not None:
+        rollback = _daemon_yield_applied(dry_run)
+        yielded_final = True
+    else:
+        try:
+            rollback = apply_tier(root, TIER_SAFE)
+        except Exception as exc:  # noqa: BLE001
+            log_diagnostic('dynfreq_daemon', 'rollback', exc)
+            rollback = {
+                'tier': TIER_SAFE, 'ok': False, 'applied': False,
+                'dry_run': False, 'writes': [], 'readback': {},
+                'errors': [{'error': type(exc).__name__}],
+            }
+        yielded_final = False
+    final_transitions = list(transitions)
+    final_transitions.append({'tier': TIER_SAFE, 'reason': exit_reason})
+    base = dict(last_status) if isinstance(last_status, dict) else {}
+    final_status = dict(base)
+    final_status.update({
+        'schema': 1, 'tool': 'baremetal-dynfreq', 'mode': 'shadow',
+        'shadow': True, 'dry_run': False, 'tier': TIER_SAFE,
+        'desired_tier': TIER_SAFE, 'reason': exit_reason,
+        'exit_reason': exit_reason, 'pid': os.getpid(),
+        'interval_s': args.interval,
+        'caps': _caps_for(TIER_SAFE, cfg=SAFE_CONFIG),
+        'applied': rollback,
+        'final_rollback': rollback,
+        'daemon_yielded_to_lease': yielded_final,
+        'thermal_active': False,
+        'thermal_tier': TIER_SAFE,
+        'transitions': final_transitions[-100:],
+    })
+    if final_lease is not None:
+        final_status['lease_owner'] = _lease_summary(final_lease)
+    _atomic_write_json(status_path, final_status)
 
 
 def run_daemon(root, status_path, args, *, clock=time.monotonic):
@@ -2028,15 +2335,7 @@ def run_daemon(root, status_path, args, *, clock=time.monotonic):
         signal_state['signum'] = signum
         stop_event.set()
 
-    for name in ('SIGTERM', 'SIGINT'):
-        sig = getattr(signal, name, None)
-        if sig is None:
-            continue
-        try:
-            old_handlers[sig] = signal.getsignal(sig)
-            signal.signal(sig, _handler)
-        except (ValueError, OSError):
-            pass
+    old_handlers = _install_signal_handlers(_handler)
     dry_run = bool(args.dry_run)
     controller = DynfreqController(root,
                                    low_load_threshold=args.low_load_seconds)
@@ -2044,161 +2343,15 @@ def run_daemon(root, status_path, args, *, clock=time.monotonic):
     last_status = None
     exit_reason = 'CYCLES_COMPLETE'
     exit_code = 0
-    cycles = 0
-    previous_time = None
-
-    def _current_lease():
-        return _active_lease(root, clock(), cleanup=not dry_run)
-
-    def _yield_applied():
-        return {
-            'tier': TIER_SAFE, 'ok': True, 'applied': False,
-            'dry_run': bool(dry_run), 'writes': [], 'readback': {},
-            'errors': [], 'yielded_to_lease': True,
-        }
-
-    def _daemon_extra(lease):
-        extra = {'daemon_yielded_to_lease': lease is not None}
-        if lease is not None:
-            extra['lease_owner'] = _lease_summary(lease)
-        return extra
-
-    def _evaluation_reason(evaluation):
-        proposed = evaluation.get('proposed_tier', TIER_SAFE)
-        reason = evaluation['reason']
-        if evaluation.get('hard_faults'):
-            reason = evaluation['hard_faults'][0]
-        elif proposed == TIER_SAFE:
-            reason = 'SHADOW_SAFE_DEFAULT'
-        return reason
-
-    thermal_active = False
-
-    def _thermal_extra(extra, transition):
-        extra['thermal_active'] = bool(thermal_active)
-        extra['thermal_tier'] = (TIER_THERMAL if thermal_active
-                                 else TIER_SAFE)
-        extra['thermal_transition'] = transition
-        extra['thermal_thresholds'] = {
-            'step_down_cpu_c': THERMAL_STEP_DOWN_CPU_C,
-            'step_down_gpu_c': THERMAL_STEP_DOWN_GPU_C,
-            'recover_cpu_c': THERMAL_RECOVER_CPU_C,
-            'recover_gpu_c': THERMAL_RECOVER_GPU_C,
-        }
-        return extra
-
     try:
-        if not dry_run:
-            startup_lease = _current_lease()
-            sample = controller.sample(dt_s=0.0, carry_from_previous=False)
-            evaluation = controller.evaluate(sample)
-            if startup_lease is not None:
-                reason = _evaluation_reason(evaluation)
-                startup_applied = _yield_applied()
-                startup_tier = TIER_SAFE
-                startup_cfg = SAFE_CONFIG
-                startup_transition = 'LEASE_YIELD'
-            else:
-                thermal_active, startup_transition = thermal_step_decision(
-                    False, sample)
-                startup_tier = TIER_THERMAL if thermal_active else TIER_SAFE
-                startup_cfg = TIER_CONFIG[startup_tier]
-                reason = ('THERMAL_STEP_DOWN' if thermal_active
-                          else 'STARTUP_SAFE')
-                startup_applied = apply_tier(root, startup_tier)
-                if not startup_applied.get('ok'):
-                    reason = ('APPLY_THERMAL_FAILED' if thermal_active
-                              else 'APPLY_SAFE_FAILED')
-            startup_status = _build_status(
-                sample, evaluation, startup_tier, startup_tier, reason,
-                startup_applied, 'shadow', False,
-                [{'tier': startup_tier, 'reason': reason}], args,
-                caps_cfg=startup_cfg,
-                extra=_thermal_extra(_daemon_extra(startup_lease),
-                                     startup_transition))
-            _atomic_write_json(status_path, startup_status)
-            last_status = startup_status
-            transitions.append({'tier': startup_tier, 'reason': reason})
-        while not stop_event.is_set():
-            now_mono = clock()
-            if previous_time is None:
-                dt_s = 0.0
-            else:
-                dt_s = max(0.0, min(now_mono - previous_time, 60.0))
-            previous_time = now_mono
-            lease = _current_lease()
-            sample = controller.sample(dt_s=dt_s, carry_from_previous=False)
-            evaluation = controller.evaluate(sample)
-            thermal_active, thermal_transition = thermal_step_decision(
-                thermal_active, sample)
-            base_tier = TIER_THERMAL if thermal_active else TIER_SAFE
-            actual_tier = base_tier
-            desired_tier = base_tier
-            reason = _evaluation_reason(evaluation)
-            if thermal_active:
-                reason = 'THERMAL_COOL_ACTIVE'
-            elif thermal_transition == 'THERMAL_RECOVER_SAFE':
-                reason = 'THERMAL_RECOVER_SAFE'
-            if lease is not None:
-                actual_tier = TIER_SAFE
-                desired_tier = TIER_SAFE
-                applied = _yield_applied()
-                if not transitions or transitions[-1].get('reason') != reason:
-                    transitions.append({'tier': actual_tier,
-                                        'reason': reason})
-                status = _build_status(
-                    sample, evaluation, actual_tier, desired_tier, reason,
-                    applied, 'shadow', bool(dry_run), transitions, args,
-                    caps_cfg=SAFE_CONFIG,
-                    extra=_thermal_extra(_daemon_extra(lease),
-                                         thermal_transition))
-                if dry_run:
-                    _print_status(status)
-                else:
-                    _atomic_write_json(status_path, status)
-                last_status = status
-            elif dry_run:
-                applied = apply_tier(root, actual_tier, dry_run=True)
-                if (not transitions or
-                        transitions[-1].get('tier') != actual_tier or
-                        transitions[-1].get('reason') != reason):
-                    transitions.append({'tier': actual_tier,
-                                        'reason': reason})
-                status = _build_status(
-                    sample, evaluation, actual_tier, desired_tier, reason,
-                    applied, 'shadow', True, transitions, args,
-                    caps_cfg=TIER_CONFIG[actual_tier],
-                    extra=_thermal_extra(_daemon_extra(None),
-                                         thermal_transition))
-                _print_status(status)
-                last_status = status
-            else:
-                applied = apply_tier(root, actual_tier)
-                actual_reason = reason
-                if not applied.get('ok'):
-                    actual_reason = ('APPLY_THERMAL_FAILED'
-                                     if actual_tier == TIER_THERMAL
-                                     else 'APPLY_SAFE_FAILED')
-                if (not transitions or
-                        transitions[-1].get('tier') != actual_tier or
-                        transitions[-1].get('reason') != actual_reason):
-                    transitions.append({'tier': actual_tier,
-                                        'reason': actual_reason})
-                status = _build_status(
-                    sample, evaluation, actual_tier, desired_tier,
-                    actual_reason, applied, 'shadow', False, transitions,
-                    args, caps_cfg=TIER_CONFIG[actual_tier],
-                    extra=_thermal_extra(_daemon_extra(None),
-                                         thermal_transition))
-                _atomic_write_json(status_path, status)
-                last_status = status
-            cycles += 1
-            if args.cycles and cycles >= args.cycles:
-                exit_reason = 'CYCLES_COMPLETE'
-                break
-            if stop_event.wait(args.interval):
-                break
+        last_status, thermal_active = _daemon_startup(
+            root, status_path, args, dry_run, controller, clock,
+            transitions)
+        last_status, thermal_active = _daemon_loop(
+            root, status_path, args, dry_run, controller, clock,
+            stop_event, transitions, thermal_active, last_status)
     except BaseException as exc:  # noqa: BLE001
+        log_diagnostic('dynfreq_daemon', 'run', exc)
         exit_reason = 'EXCEPTION_' + type(exc).__name__
         exit_code = 1
     finally:
@@ -2211,48 +2364,12 @@ def run_daemon(root, status_path, args, *, clock=time.monotonic):
             else:
                 exit_reason = 'SIGNAL_%s' % signum
         if not dry_run:
-            final_lease = _current_lease()
-            if final_lease is not None:
-                rollback = _yield_applied()
-                yielded_final = True
-            else:
-                try:
-                    rollback = apply_tier(root, TIER_SAFE)
-                except Exception as exc:  # noqa: BLE001
-                    rollback = {
-                        'tier': TIER_SAFE, 'ok': False, 'applied': False,
-                        'dry_run': False, 'writes': [], 'readback': {},
-                        'errors': [{'error': type(exc).__name__}],
-                    }
-                yielded_final = False
-            final_transitions = list(transitions)
-            final_transitions.append({'tier': TIER_SAFE,
-                                      'reason': exit_reason})
-            base = dict(last_status) if isinstance(last_status, dict) else {}
-            final_status = dict(base)
-            final_status.update({
-                'schema': 1, 'tool': 'baremetal-dynfreq', 'mode': 'shadow',
-                'shadow': True, 'dry_run': False, 'tier': TIER_SAFE,
-                'desired_tier': TIER_SAFE, 'reason': exit_reason,
-                'exit_reason': exit_reason, 'pid': os.getpid(),
-                'interval_s': args.interval,
-                'caps': _caps_for(TIER_SAFE, cfg=SAFE_CONFIG),
-                'applied': rollback,
-                'final_rollback': rollback,
-                'daemon_yielded_to_lease': yielded_final,
-                'thermal_active': False,
-                'thermal_tier': TIER_SAFE,
-                'transitions': final_transitions[-100:],
-            })
-            if final_lease is not None:
-                final_status['lease_owner'] = _lease_summary(final_lease)
-            _atomic_write_json(status_path, final_status)
-        for sig, old in old_handlers.items():
-            try:
-                signal.signal(sig, old)
-            except (ValueError, OSError):
-                pass
+            _daemon_write_final(
+                root, status_path, args, dry_run, clock,
+                transitions, last_status, exit_reason)
+        _restore_signal_handlers(old_handlers)
     return exit_code
+
 
 
 def parse_args(argv):
@@ -2333,7 +2450,8 @@ def main(argv=None):
         if args.daemon:
             return run_daemon(root, status_path, args)
         return run_once(root, status_path, args)
-    except Exception:  # noqa: BLE001 - never leave un-failed-closed
+    except Exception as exc:  # noqa: BLE001 - never leave un-failed-closed
+        log_diagnostic('dynfreq_main', 'main', exc)
         return 1
 
 

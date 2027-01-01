@@ -2008,63 +2008,65 @@ def provision_m3_metadata(constants, image_size: int,
             temp_ctx.cleanup()
 
 
-def execute_deploy(args: argparse.Namespace) -> int:
+def _deploy_validate_args(args):
     profile = load_device_profile()
     package = Path(args.package).resolve() if args.package else None
     if package is not None and not package.is_file():
-        print(f"ERROR: package not found: {package}", file=sys.stderr)
-        return 2
-    rootfs = Path(args.rootfs).resolve() if getattr(args, "rootfs", None) else None
+        return None, f"ERROR: package not found: {package}"
+    rootfs = (Path(args.rootfs).resolve()
+              if getattr(args, "rootfs", None) else None)
     if rootfs is not None and not rootfs.is_file():
-        print(f"ERROR: rootfs image not found: {rootfs}", file=sys.stderr)
-        return 2
+        return None, f"ERROR: rootfs image not found: {rootfs}"
     python_runtime = (
         Path(args.python_runtime).resolve()
         if getattr(args, "python_runtime", None) else None)
     if python_runtime is not None and not python_runtime.exists():
-        print(f"ERROR: python runtime not found: {python_runtime}",
-              file=sys.stderr)
-        return 2
+        return None, f"ERROR: python runtime not found: {python_runtime}"
     python_runtime_sha256 = getattr(args, "python_runtime_sha256", None)
     if python_runtime_sha256 is not None:
         if python_runtime is None:
-            print("ERROR: --python-runtime-sha256 requires --python-runtime",
-                  file=sys.stderr)
-            return 2
+            return None, ("ERROR: --python-runtime-sha256 requires "
+                          "--python-runtime")
         if not PYTHON_RUNTIME_HEX64_RE.match(python_runtime_sha256):
-            print("ERROR: --python-runtime-sha256 must be 64 hex digits",
-                  file=sys.stderr)
-            return 2
+            return None, ("ERROR: --python-runtime-sha256 must be 64 hex "
+                          "digits")
     init_m3 = bool(getattr(args, "init_m3", False))
     m3_carrier_file = (
         Path(args.m3_carrier_file).resolve()
         if getattr(args, "m3_carrier_file", None) else None)
     if m3_carrier_file is not None and not m3_carrier_file.is_file():
-        print(f"ERROR: M3 carrier file not found: {m3_carrier_file}",
-              file=sys.stderr)
-        return 2
+        return None, f"ERROR: M3 carrier file not found: {m3_carrier_file}"
     m3_image_size = getattr(args, "m3_image_size", DEFAULT_M3_IMAGE_SIZE)
     m3_out_dir = (
         Path(args.m3_out_dir).resolve()
         if getattr(args, "m3_out_dir", None) else None)
-    try:
-        constants = device_constants(profile)
-        plan = build_deploy_plan(
-            profile, package, args.skip_blobs, args.dry_run, rootfs=rootfs,
-            python_runtime=python_runtime,
-            python_runtime_sha256=python_runtime_sha256,
-            init_m3=init_m3, m3_carrier_file=m3_carrier_file,
-            m3_image_size=m3_image_size, m3_out_dir=m3_out_dir)
-    except (OSError, RuntimeError, ValueError) as exc:
-        print(f"ERROR: cannot build deploy plan: {exc}", file=sys.stderr)
-        return 2
-    if args.dry_run:
-        print(json.dumps(plan, indent=2, ensure_ascii=False))
-        return 0
-    if profile is None:
-        print("ERROR: device profile could not be loaded", file=sys.stderr)
-        return 2
+    return {
+        "profile": profile, "package": package, "rootfs": rootfs,
+        "python_runtime": python_runtime,
+        "python_runtime_sha256": python_runtime_sha256,
+        "init_m3": init_m3, "m3_carrier_file": m3_carrier_file,
+        "m3_image_size": m3_image_size, "m3_out_dir": m3_out_dir,
+    }, None
 
+
+def _deploy_build_plan(args, values):
+    try:
+        constants = device_constants(values["profile"])
+        plan = build_deploy_plan(
+            values["profile"], values["package"], args.skip_blobs,
+            args.dry_run, rootfs=values["rootfs"],
+            python_runtime=values["python_runtime"],
+            python_runtime_sha256=values["python_runtime_sha256"],
+            init_m3=values["init_m3"],
+            m3_carrier_file=values["m3_carrier_file"],
+            m3_image_size=values["m3_image_size"],
+            m3_out_dir=values["m3_out_dir"])
+    except (OSError, RuntimeError, ValueError) as exc:
+        return None, None, str(exc)
+    return constants, plan, None
+
+
+def _deploy_adb_preflight(args, constants):
     print("[1/9] Checking ADB, device model, kernel, root and Stock invariants...")
     adb_ok, adb_info = check_adb_available(serial=args.serial)
     if not adb_ok:
@@ -2087,7 +2089,10 @@ def execute_deploy(args: argparse.Namespace) -> int:
                   invariants["errors"], file=sys.stderr)
             return 1
     print("      PASS:", invariants["facts"])
+    return 0
 
+
+def _deploy_extract_and_controller(args, constants):
     if not args.skip_blobs:
         print("[2/9] Extracting read-only hardware topology and firmware manifest...")
         ok, message = extract_device_blobs(constants, args.serial)
@@ -2097,7 +2102,6 @@ def execute_deploy(args: argparse.Namespace) -> int:
         print("      DONE:", message)
     else:
         print("[2/9] Skipping blob extraction.")
-
     print("[3/9] Deploying complete controller tree to "
           f"{constants['controller_dir']}/ ...")
     ok, message = deploy_controller(constants, args.serial)
@@ -2106,7 +2110,10 @@ def execute_deploy(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 1
     print(f"      DONE: controller files installed ({message}).")
+    return 0
 
+
+def _deploy_runtime_and_boot(args, constants, values):
     print("[4/9] Deploying complete local No-PC runtime to "
           f"{constants['controller_dir']}/ and {LOCAL_RUNTIME} ...")
     ok, message = deploy_local_runtime(constants, args.serial)
@@ -2115,68 +2122,75 @@ def execute_deploy(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 1
     print(f"      DONE: {message} installed (staged + chmod 0755 + sh -n).")
-
+    python_runtime = values["python_runtime"]
     if python_runtime is not None:
         print("[4b/9] Validating and provisioning open-source ARM64 Python 3 "
               f"runtime from {python_runtime.name} ...")
         ok, message = provision_python_runtime(
-            constants, python_runtime, python_runtime_sha256, args.serial)
+            constants, python_runtime, values["python_runtime_sha256"],
+            args.serial)
         if not ok:
             print(f"ERROR: Python runtime provisioning failed: {message}",
                   file=sys.stderr)
             print("        " + python_runtime_usage_hint(), file=sys.stderr)
             return 1
         print(f"      DONE: {message}")
-
     print("[5/9] Generating and installing bml-boot wrapper...")
     ok, message = install_bml_boot(constants, args.serial)
     if not ok:
         print(f"ERROR: {message}", file=sys.stderr)
         return 1
     print(f"      DONE: {message} installed and syntax-checked.")
-
     print("[6/9] Installing and syntax-checking boot-linux.sh ...")
     ok, message = install_boot_script(constants, args.serial)
     if not ok:
         print(f"ERROR: {message}", file=sys.stderr)
         return 1
     print(f"      DONE: {message} installed (wakelock + setsid).")
+    return 0
 
-    if rootfs is not None:
-        print(f"[7/9] Pushing rootfs image {rootfs.name} "
-              f"({rootfs.stat().st_size:,} B) and verifying SHA-256...")
-        ok, message = install_rootfs_image(
-            constants, rootfs, plan["rootfs_sha256"], args.serial)
+
+def _deploy_rootfs(args, constants, values, plan):
+    rootfs = values["rootfs"]
+    if rootfs is None:
+        print("[7/9] No --rootfs supplied; skipping KDE rootfs image install.")
+        return 0
+    print(f"[7/9] Pushing rootfs image {rootfs.name} "
+          f"({rootfs.stat().st_size:,} B) and verifying SHA-256...")
+    ok, message = install_rootfs_image(
+        constants, rootfs, plan["rootfs_sha256"], args.serial)
+    if not ok:
+        print(f"ERROR: rootfs deployment failed: {message}",
+              file=sys.stderr)
+        return 1
+    print(f"      DONE: rootfs image SHA-256 verified: {message}")
+    return 0
+
+
+def _deploy_no_package_tail(args, constants, values):
+    print("[8/9] No --package supplied; skipping package push, carrier "
+          "provisioning and four-gate stage-only check.")
+    if values["init_m3"]:
+        print("[M3] Initializing and installing M3 persistent-storage "
+              "metadata ...")
+        ok, message, summary = provision_m3_metadata(
+            constants, values["m3_image_size"],
+            values["m3_carrier_file"], values["m3_out_dir"], args.serial)
         if not ok:
-            print(f"ERROR: rootfs deployment failed: {message}",
+            print(f"ERROR: M3 metadata initialization failed: {message}",
                   file=sys.stderr)
             return 1
-        print(f"      DONE: rootfs image SHA-256 verified: {message}")
-    else:
-        print("[7/9] No --rootfs supplied; skipping KDE rootfs image install.")
+        print(f"      DONE: {message} "
+              f"(mode={(summary or {}).get('mode', 'unknown')})")
+    print("[9/9] Re-run with --package <release.tar> once your device "
+          "runtime is ready to provision and validate.")
+    print("\nStaging complete. Unplug USB and run /sdcard/boot-linux.sh "
+          "with your existing root environment (for example MT Manager) "
+          "to launch.")
+    return 0
 
-    if package is None:
-        print("[8/9] No --package supplied; skipping package push, carrier "
-              "provisioning and four-gate stage-only check.")
-        if init_m3:
-            print("[M3] Initializing and installing M3 persistent-storage "
-                  "metadata ...")
-            ok, message, summary = provision_m3_metadata(
-                constants, m3_image_size, m3_carrier_file, m3_out_dir,
-                args.serial)
-            if not ok:
-                print(f"ERROR: M3 metadata initialization failed: {message}",
-                      file=sys.stderr)
-                return 1
-            print(f"      DONE: {message} "
-                  f"(mode={(summary or {}).get('mode', 'unknown')})")
-        print("[9/9] Re-run with --package <release.tar> once your device "
-              "runtime is ready to provision and validate.")
-        print("\nStaging complete. Unplug USB and run /sdcard/boot-linux.sh "
-              "with your existing root environment (for example MT Manager) "
-              "to launch.")
-        return 0
 
+def _deploy_push_package(args, constants, plan, package):
     expected_sha = plan["package_sha256"]
     remote_pkg = plan["package_remote"]
     print(f"[8/9] Pushing {package.name} ({package.stat().st_size:,} B) "
@@ -2212,9 +2226,12 @@ def execute_deploy(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 1
     print("      DONE: package SHA-256 verified.")
+    return 0
 
+
+def _deploy_runtime_check(args, constants, package, values):
     runtime = device_runtime_status(args.serial)
-    if (not runtime["python"] and python_runtime is None):
+    if not runtime["python"] and values["python_runtime"] is None:
         package_runtime = None
         try:
             package_runtime = detect_package_python_runtime(package)
@@ -2241,20 +2258,28 @@ def execute_deploy(args: argparse.Namespace) -> int:
         return 1
     print(f"      runtime ready: python={runtime['python']} "
           f"local_backend={LOCAL_RUNTIME}")
+    return 0
 
-    if init_m3:
-        print("[M3] Initializing and installing M3 persistent-storage "
-              "metadata ...")
-        ok, message, summary = provision_m3_metadata(
-            constants, m3_image_size, m3_carrier_file, m3_out_dir,
-            args.serial)
-        if not ok:
-            print(f"ERROR: M3 metadata initialization failed: {message}",
-                  file=sys.stderr)
-            return 1
-        print(f"      DONE: {message} "
-              f"(mode={(summary or {}).get('mode', 'unknown')})")
 
+def _deploy_m3_metadata(args, constants, values):
+    if not values["init_m3"]:
+        return 0
+    print("[M3] Initializing and installing M3 persistent-storage "
+          "metadata ...")
+    ok, message, summary = provision_m3_metadata(
+        constants, values["m3_image_size"], values["m3_carrier_file"],
+        values["m3_out_dir"], args.serial)
+    if not ok:
+        print(f"ERROR: M3 metadata initialization failed: {message}",
+              file=sys.stderr)
+        return 1
+    print(f"      DONE: {message} "
+          f"(mode={(summary or {}).get('mode', 'unknown')})")
+    return 0
+
+
+def _deploy_provision_and_stage(args, constants, plan):
+    remote_pkg = plan["package_remote"]
     print("[9/9] Provisioning carrier and running fail-closed --stage-only "
           "four-gate checks...")
     provision_cmd = (
@@ -2274,12 +2299,11 @@ def execute_deploy(args: argparse.Namespace) -> int:
     lines = [line for line in out.strip().splitlines() if line.strip()]
     print("      DONE: carrier provisioned:",
           lines[-1] if lines else "ok")
-
     stage_cmd = (
         f"{constants['bml_boot']} "
         f"--profile {constants['device_profile']} --stage-only "
         f"--prepare-report {constants['prepare_report']} "
-        "--boot-sha16 \"$("
+        "--boot-sha16 \"$(" 
         "bml_boot_id=$(cat /proc/sys/kernel/random/boot_id); "
         "bml_boot_id=$(printf '%s' \"$bml_boot_id\" | "
         "sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); "
@@ -2303,6 +2327,49 @@ def execute_deploy(args: argparse.Namespace) -> int:
           "with your existing root environment (for example MT Manager) "
           "to launch.")
     return 0
+
+
+def execute_deploy(args: argparse.Namespace) -> int:
+    values, error = _deploy_validate_args(args)
+    if error is not None:
+        print(error, file=sys.stderr)
+        return 2
+    constants, plan, plan_error = _deploy_build_plan(args, values)
+    if plan_error is not None:
+        print(f"ERROR: cannot build deploy plan: {plan_error}",
+              file=sys.stderr)
+        return 2
+    if args.dry_run:
+        print(json.dumps(plan, indent=2, ensure_ascii=False))
+        return 0
+    if values["profile"] is None:
+        print("ERROR: device profile could not be loaded", file=sys.stderr)
+        return 2
+    rc = _deploy_adb_preflight(args, constants)
+    if rc:
+        return rc
+    rc = _deploy_extract_and_controller(args, constants)
+    if rc:
+        return rc
+    rc = _deploy_runtime_and_boot(args, constants, values)
+    if rc:
+        return rc
+    rc = _deploy_rootfs(args, constants, values, plan)
+    if rc:
+        return rc
+    if values["package"] is None:
+        return _deploy_no_package_tail(args, constants, values)
+    rc = _deploy_push_package(args, constants, plan, values["package"])
+    if rc:
+        return rc
+    rc = _deploy_runtime_check(
+        args, constants, values["package"], values)
+    if rc:
+        return rc
+    rc = _deploy_m3_metadata(args, constants, values)
+    if rc:
+        return rc
+    return _deploy_provision_and_stage(args, constants, plan)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

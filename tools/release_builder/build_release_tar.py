@@ -41,6 +41,13 @@ CORE_USERLAND_FILES = (
     "core/desktop/baremetal-health-check.py",
     "core/desktop/pen_res_fix.py",
     "core/desktop/autobright_toggle.sh",
+    "core/diagnostics.py",
+    "core/stage2/__init__.py",
+    "core/stage2/common.py",
+    "core/stage2/mounts.py",
+    "core/stage2/services.py",
+    "core/stage2/staging.py",
+    "core/stage2/lifecycle.py",
     "core/stage2/native_local_stage2.py",
     "devices/vivo-pad6-pro-sm8850/device.yaml",
 )

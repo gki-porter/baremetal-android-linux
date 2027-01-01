@@ -148,6 +148,26 @@ static void log_int(int64_t v) {
     while (i > 0) sys_write(1, &buf[--i], 1);
 }
 
+static int write_all(int fd, const void *buf, long len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    long done = 0;
+    int retries = 0;
+    while (done < len) {
+        long n = sys_write(fd, p + done, len - done);
+        if (n < 0) {
+            if (n == -4 && retries < 16) {
+                retries++;
+                continue;
+            }
+            return (int)n;
+        }
+        if (n == 0) return -5;
+        done += n;
+        retries = 0;
+    }
+    return 0;
+}
+
 static int setup_abs(int fd, uint16_t code, int32_t minv, int32_t maxv, int32_t res) {
     if (sys_ioctl(fd, UI_SET_ABSBIT, code) < 0) return -1;
     struct uinput_abs_setup as;
@@ -159,9 +179,25 @@ static int setup_abs(int fd, uint16_t code, int32_t minv, int32_t maxv, int32_t 
     return (sys_ioctl(fd, UI_ABS_SETUP, (unsigned long)&as) < 0) ? -1 : 0;
 }
 
-static void emit(int fd, uint16_t type, uint16_t code, int32_t val) {
+static int emit_error_budget = 8;
+
+static int emit(int fd, uint16_t type, uint16_t code, int32_t val) {
     struct input_event ev = { 0, 0, type, code, val };
-    sys_write(fd, &ev, sizeof(ev));
+    int rc = write_all(fd, &ev, sizeof(ev));
+    if (rc < 0) {
+        if (emit_error_budget > 0) {
+            emit_error_budget--;
+            log_str("ERR uinput_write type=");
+            log_int(type);
+            log_str(" code=");
+            log_int(code);
+            log_str(" rc=");
+            log_int(rc);
+            log_str("\n");
+        }
+        return -1;
+    }
+    return 0;
 }
 
 static int32_t base_acc[THP_MAX_WORDS];
@@ -173,17 +209,23 @@ void _start(void) {
     int ufd = (int)sys_openat("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (ufd < 0) { log_str("ERR open uinput="); log_int(ufd); log_str("\n"); sys_exit(1); }
 
-    sys_ioctl(ufd, UI_SET_EVBIT, EV_SYN);
-    sys_ioctl(ufd, UI_SET_EVBIT, EV_KEY);
-    sys_ioctl(ufd, UI_SET_EVBIT, EV_ABS);
-    sys_ioctl(ufd, UI_SET_KEYBIT, BTN_TOUCH);
-    sys_ioctl(ufd, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
-    setup_abs(ufd, ABS_X, 0, SCREEN_W - 1, 10);
-    setup_abs(ufd, ABS_Y, 0, SCREEN_H - 1, 10);
-    setup_abs(ufd, ABS_MT_SLOT, 0, 4, 0);
-    setup_abs(ufd, ABS_MT_TRACKING_ID, 0, 65535, 0);
-    setup_abs(ufd, ABS_MT_POSITION_X, 0, SCREEN_W - 1, 10);
-    setup_abs(ufd, ABS_MT_POSITION_Y, 0, SCREEN_H - 1, 10);
+    if (sys_ioctl(ufd, UI_SET_EVBIT, EV_SYN) < 0 ||
+        sys_ioctl(ufd, UI_SET_EVBIT, EV_KEY) < 0 ||
+        sys_ioctl(ufd, UI_SET_EVBIT, EV_ABS) < 0 ||
+        sys_ioctl(ufd, UI_SET_KEYBIT, BTN_TOUCH) < 0 ||
+        sys_ioctl(ufd, UI_SET_PROPBIT, INPUT_PROP_DIRECT) < 0) {
+        log_str("ERR uinput set_bits\n");
+        sys_exit(2);
+    }
+    if (setup_abs(ufd, ABS_X, 0, SCREEN_W - 1, 10) < 0 ||
+        setup_abs(ufd, ABS_Y, 0, SCREEN_H - 1, 10) < 0 ||
+        setup_abs(ufd, ABS_MT_SLOT, 0, 4, 0) < 0 ||
+        setup_abs(ufd, ABS_MT_TRACKING_ID, 0, 65535, 0) < 0 ||
+        setup_abs(ufd, ABS_MT_POSITION_X, 0, SCREEN_W - 1, 10) < 0 ||
+        setup_abs(ufd, ABS_MT_POSITION_Y, 0, SCREEN_H - 1, 10) < 0) {
+        log_str("ERR uinput setup_abs\n");
+        sys_exit(2);
+    }
 
     struct uinput_setup us;
     mem_zero(&us, sizeof(us));
@@ -302,10 +344,14 @@ void _start(void) {
                     int now_active = active ? (max_v >= thresh_up) : (max_v >= thresh_down);
                     if (now_active) {
                         int64_t sum_w = 0, sum_r = 0, sum_c = 0;
-                        int r0 = mr - 2; if (r0 < 0) r0 = 0;
-                        int r1 = mr + 2; if (r1 >= ROWS) r1 = ROWS - 1;
-                        int c0 = mc - 2; if (c0 < 0) c0 = 0;
-                        int c1 = mc + 2; if (c1 >= COLS) c1 = COLS - 1;
+                        int r0 = mr - 2;
+                        if (r0 < 0) r0 = 0;
+                        int r1 = mr + 2;
+                        if (r1 >= ROWS) r1 = ROWS - 1;
+                        int c0 = mc - 2;
+                        if (c0 < 0) c0 = 0;
+                        int c1 = mc + 2;
+                        if (c1 >= COLS) c1 = COLS - 1;
                         for (int r = r0; r <= r1; r++) {
                             for (int c = c0; c <= c1; c++) {
                                 int v = diff_grid[r][c];
@@ -319,12 +365,15 @@ void _start(void) {
                         if (sum_w <= 0) { sum_w = 1; sum_r = mr; sum_c = mc; }
                         int32_t px = (int32_t)((sum_c * (SCREEN_W - 1)) / (sum_w * (COLS - 1)));
                         int32_t py = (int32_t)((sum_r * (SCREEN_H - 1)) / (sum_w * (ROWS - 1)));
-                        if (px < 0) px = 0; if (px >= SCREEN_W) px = SCREEN_W - 1;
-                        if (py < 0) py = 0; if (py >= SCREEN_H) py = SCREEN_H - 1;
+                        if (px < 0) px = 0;
+                        if (px >= SCREEN_W) px = SCREEN_W - 1;
+                        if (py < 0) py = 0;
+                        if (py >= SCREEN_H) py = SCREEN_H - 1;
 
                         if (!active) {
                             active = 1;
-                            tid = (tid + 1) & 0x7fff; if (!tid) tid = 1;
+                            tid = (tid + 1) & 0x7fff;
+                            if (!tid) tid = 1;
                             last_x = px; last_y = py;
                             emit(ufd, EV_ABS, ABS_MT_SLOT, 0);
                             emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, tid);

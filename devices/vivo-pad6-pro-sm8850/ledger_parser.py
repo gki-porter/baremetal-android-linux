@@ -60,9 +60,8 @@ def parse_kv(tokens: str) -> dict:
     return out
 
 
-def parse_report(text: str) -> dict:
-    lines = [ln.rstrip("\r\n") for ln in text.splitlines()]
-    rep = {
+def _new_report(lines: list[str]) -> dict:
+    return {
         "header_ok": bool(lines and lines[0].startswith(
             "# ram16g_ro_ledger")),
         "end_seen": False,
@@ -103,380 +102,442 @@ def parse_report(text: str) -> dict:
         "truncation_lines": [],
         "unknown_lines": [],
     }
+
+
+def _line_end(rep, key, val, kv, ln):
+    if val.strip() == "1":
+        rep["end_seen"] = True
+
+
+def _line_kv_store(rep, key, val, kv, ln):
+    if key == "symbol_detail":
+        if "name" in kv:
+            rep["symbol_details"][kv["name"]] = kv
+        else:
+            rep["unknown_lines"].append(ln[:120])
+    elif key == "membuf_list_summary":
+        rep["membuf_list_summary"] = kv
+    elif key == "membuf_xa_summary":
+        rep["membuf_xa_summary"] = kv
+    elif key == "membuf_current_vmid":
+        rep["membuf_current_vmid"] = kv
+    elif key == "iommu_summary":
+        rep["iommu_summary"] = kv
+    elif key == "iommu_page_pool_count":
+        rep["iommu_page_pool_count_raw"] = kv.get("raw")
+    else:
+        rep[key] = kv
+
+
+def _line_exclude(rep, key, val, kv, ln):
+    for part in val.split(","):
+        if ":" in part and "-" in part:
+            nm, rng = part.split(":", 1)
+            lo_s, hi_s = rng.split("-", 1)
+            try:
+                rep["exclude_defs"][nm] = (int(lo_s, 16),
+                                           int(hi_s, 16))
+            except ValueError:
+                rep["unknown_lines"].append(ln[:120])
+
+
+def _line_note(rep, key, val, kv, ln):
+    if key in ("membuf_sgl_truncated", "membuf_list_truncated"):
+        rep["truncation_lines"].append(ln[:160])
+    elif key in ("membuf_list_anomaly", "membuf_xa_anomaly"):
+        rep["anomaly_lines"].append(ln[:160])
+    elif key == "kgsl_error":
+        rep["kgsl_issues"].append(ln[:160])
+    elif key == "report":
+        pass
+
+
+def _line_membuf_list(rep, key, val, kv, ln):
+    if "obj" in kv:
+        try:
+            obj = int(kv["obj"])
+        except ValueError:
+            rep["anomaly_lines"].append(ln[:160])
+            return
+        entry = {
+            "obj": obj,
+            "handle": int(kv.get("handle", "0")),
+            "handle_hex": kv.get("handle_hex", ""),
+            "state": kv.get("state", ""),
+            "cur_perm": kv.get("cur_perm", ""),
+            "size": int(kv.get("size", "0")),
+            "nvmids": int(kv.get("nvmids", "0")),
+            "max_vmids": int(kv.get("max_vmids", "0")),
+            "xa_member": int(kv.get("xa_member", "0")),
+            "truncated": int(kv.get("truncated", "0")),
+            "vmids": [],
+            "sgl": [],
+        }
+        rep["list_entries"][obj] = entry
+        rep["list_count"] += 1
+    elif kv.get("unavailable") or "error" in kv:
+        rep["anomaly_lines"].append(ln[:160])
+
+
+def _line_membuf_vmid(rep, key, val, kv, ln):
+    if "obj" not in kv:
+        return
+    try:
+        obj = int(kv["obj"])
+    except ValueError:
+        return
+    e = rep["list_entries"].get(obj)
+    if e is not None:
+        e["vmids"].append({
+            "idx": int(kv.get("idx", "0")),
+            "vmid": int(kv.get("vmid", "0")),
+            "perm": int(kv.get("perm", "0")),
+        })
+
+
+def _line_membuf_sgl(rep, key, val, kv, ln):
+    if "pa" in kv and "-" in kv["pa"]:
+        try:
+            lo_s, hi_s = kv["pa"].split("-", 1)
+            lo, hi = int(lo_s, 16), int(hi_s, 16)
+            obj = int(kv.get("obj", "-1"))
+            rec = {
+                "obj": obj,
+                "range": int(kv.get("range", "0")),
+                "lo": lo,
+                "hi": hi,
+                "bytes": int(kv.get("bytes", "0")),
+                "excl_mask": int(kv.get("excl_mask", "0")),
+            }
+            rep["sgl_ranges"].append(rec)
+            if obj in rep["list_entries"]:
+                rep["list_entries"][obj]["sgl"].append(rec)
+        except ValueError:
+            rep["sgl_issues"].append(ln[:160])
+    elif "error" in kv or "chain_unsupported" in kv:
+        rep["sgl_issues"].append(ln[:160])
+    elif "chain_error" in kv:
+        rep["sgl_issues"].append(ln[:160])
+
+
+def _line_membuf_sgl_cov(rep, key, val, kv, ln):
+    try:
+        obj = int(kv["obj"])
+        cov = {
+            "obj": obj,
+            "walked_entries": int(kv["walked_entries"]),
+            "expected_entries": int(kv["expected_entries"]),
+            "chain_jumps": int(kv.get("chain_jumps", "0")),
+            "sgl_bytes_sum": int(kv["sgl_bytes_sum"]),
+            "range_bytes_sum": int(kv["range_bytes_sum"]),
+            "vmperm_size": int(kv["vmperm_size"]),
+            "coverage_gap_bytes": int(kv["coverage_gap_bytes"]),
+            "truncated": int(kv.get("truncated", "0")),
+            "end_seen": int(kv.get("end_seen", "0")),
+            "coverage_short": int(kv.get("coverage_short", "0")),
+        }
+        rep["sgl_cov"][obj] = cov
+        if obj in rep["list_entries"]:
+            rep["list_entries"][obj]["cov"] = cov
+    except (KeyError, ValueError):
+        rep["sgl_issues"].append(ln[:160])
+
+
+def _line_membuf_xa(rep, key, val, kv, ln):
+    if "key" in kv:
+        try:
+            key_i = int(kv["key"], 16)
+            rec = {
+                "key": key_i,
+                "handle": int(kv.get("handle", "0")),
+                "size": int(kv.get("size", "0")),
+                "nvmids": int(kv.get("nvmids", "0")),
+                "max_vmids": int(kv.get("max_vmids", "0")),
+                "truncated": int(kv.get("truncated", "0")),
+                "match": int(kv.get("match", "0")),
+                "vmids": [],
+            }
+            rep["xa_entries"][key_i] = rec
+            rep["xa_count"] += 1
+        except ValueError:
+            rep["sgl_issues"].append(ln[:160])
+    elif "unavailable" in kv or "error" in kv:
+        rep["anomaly_lines"].append(ln[:160])
+
+
+def _line_membuf_xa_vmid(rep, key, val, kv, ln):
+    if "key" not in kv:
+        return
+    try:
+        key_i = int(kv["key"], 16)
+        e = rep["xa_entries"].get(key_i)
+        if e is not None:
+            e["vmids"].append({
+                "idx": int(kv.get("idx", "0")),
+                "vmid": int(kv.get("vmid", "0")),
+                "perm": int(kv.get("perm", "0")),
+            })
+    except ValueError:
+        pass
+
+
+def _line_membuf_sgt(rep, key, val, kv, ln):
+    if "obj" not in kv:
+        return
+    try:
+        obj = int(kv["obj"])
+        if obj in rep["list_entries"]:
+            rep["list_entries"][obj]["sgt"] = {
+                "nents": int(kv.get("nents", "0")),
+                "orig_nents": int(kv.get("orig_nents", "0")),
+            }
+    except ValueError:
+        rep["sgl_issues"].append(ln[:160])
+
+
+def _line_iommu_pool_alloc(rep, key, val, kv, ln):
+    if "key" in kv:
+        rep["iommu_allocs"].append(kv)
+    else:
+        rep["anomaly_lines"].append(ln[:160])
+
+
+def _line_iommu_pool_page(rep, key, val, kv, ln):
+    if "key" in kv and "pfn" in kv and "pa" in kv:
+        try:
+            k = int(kv["key"], 0)
+            rep["iommu_pages"].setdefault(k, []).append({
+                "index": int(kv.get("index", "0")),
+                "vmid": int(kv.get("vmid", "0")),
+                "pfn": int(kv["pfn"], 16),
+                "pa": int(kv["pa"], 16),
+            })
+        except ValueError:
+            rep["anomaly_lines"].append(ln[:160])
+    else:
+        rep["anomaly_lines"].append(ln[:160])
+
+
+def _line_iommu_pfn_dump(rep, key, val, kv, ln):
+    if "key" in kv:
+        try:
+            k = int(kv["key"], 0)
+            rep["iommu_pfn_dumps"][k] = {
+                "key": k,
+                "pages": int(kv.get("pages", "0")),
+                "emitted": int(kv.get("emitted", "0")),
+                "limit": int(kv.get("limit", "0")),
+                "complete": int(kv.get("complete", "0")),
+            }
+        except ValueError:
+            rep["anomaly_lines"].append(ln[:160])
+    else:
+        rep["anomaly_lines"].append(ln[:160])
+
+
+def _line_iommu_bucket(rep, key, val, kv, ln):
+    try:
+        b = int(kv["bucket"])
+        rep["iommu_buckets"][b] = {
+            "bucket": b,
+            "start": int(kv.get("start", "0"), 16),
+            "size": int(kv.get("size", "0"), 16),
+            "pages": int(kv.get("pages", "0")),
+            "bytes": int(kv.get("bytes", "0")),
+            "excl_mask": int(kv.get("excl_mask", "0")),
+        }
+    except (ValueError, KeyError):
+        rep["anomaly_lines"].append(ln[:160])
+
+
+def _line_iommu_misc(rep, key, val, kv, ln):
+    if key == "iommu_bucket_overflow":
+        try:
+            rep["iommu_overflow_pages"] = int(kv.get("pages", "0"))
+        except ValueError:
+            pass
+    elif key == "iommu_pool":
+        if "unavailable" in kv or "error" in kv:
+            rep["anomaly_lines"].append(ln[:160])
+
+
+def _kgsl_name_fields(val):
+    m_name = re.search(r"(?:^|\s)name=(.*?)(?=\s+size=)", val)
+    fields = {}
+    if m_name:
+        nm = m_name.group(1).strip()
+        if len(nm) >= 2 and nm[0] == '"' and nm[-1] == '"':
+            nm = nm[1:-1]
+        prefix = val[:m_name.start()]
+        rest = val[m_name.end():]
+        tokens = prefix.split() + rest.split()
+    else:
+        nm = ""
+        tokens = val.split()
+    for tok in tokens:
+        if "=" in tok:
+            k2, v2 = tok.split("=", 1)
+            fields[k2] = v2
+    return nm, fields
+
+
+def _line_kgsl_diag(rep, key, val, kv, ln):
+    nm, fields = _kgsl_name_fields(val)
+    try:
+        rec = {
+            "idx": int(fields["idx"]),
+            "name": nm,
+            "size": int(fields["size"]),
+            "flags": int(fields["flags"], 0),
+            "sgt_raw": int(fields["sgt_raw"], 0),
+        }
+        if not nm or any(not (0x20 <= ord(ch) <= 0x7e) for ch in nm):
+            rep["kgsl_issues"].append(ln[:160])
+        else:
+            rep["kgsl_diags"].append(rec)
+    except (KeyError, ValueError):
+        rep["kgsl_issues"].append(ln[:160])
+
+
+def _line_kgsl_global(rep, key, val, kv, ln):
+    nm, fields = _kgsl_name_fields(val)
+    try:
+        rec = {
+            "idx": int(fields["idx"]),
+            "name": nm,
+            "size": int(fields["size"]),
+            "flags": int(fields["flags"], 0),
+            "secure": int(fields["secure"]),
+            "nents": int(fields["nents"]),
+            "walked": int(fields["walked"]),
+            "bytes_sum": int(fields["bytes_sum"]),
+            "gap": int(fields["gap"]),
+            "sgt_null": int(fields.get("sgt_null", "0")),
+            "has_sgt_null": "sgt_null" in fields,
+        }
+        for opt in ("orig_nents", "chain_jumps", "pages"):
+            if opt in fields:
+                rec[opt] = int(fields[opt])
+        if not nm or any(not (0x20 <= ord(ch) <= 0x7e) for ch in nm):
+            rep["kgsl_issues"].append(ln[:160])
+        rep["kgsl_globals"].append(rec)
+    except (KeyError, ValueError):
+        rep["kgsl_issues"].append(ln[:160])
+
+
+def _line_kgsl_secure_bucket(rep, key, val, kv, ln):
+    try:
+        b = int(kv["bucket"])
+        rec = {
+            "bucket": b,
+            "start": int(kv["start"], 16),
+            "size": int(kv["size"], 16),
+            "pages": int(kv["pages"]),
+            "bytes": int(kv["bytes"]),
+            "excl_mask": int(kv["excl_mask"]),
+        }
+        if b in rep["kgsl_secure_buckets"]:
+            rep["kgsl_issues"].append(
+                f"duplicate kgsl_secure_bucket bucket={b}")
+        rep["kgsl_secure_buckets"][b] = rec
+    except (KeyError, ValueError):
+        rep["kgsl_issues"].append(ln[:160])
+
+
+def _line_kgsl_secure_run(rep, key, val, kv, ln):
+    try:
+        need = ("idx", "start", "end", "pages", "bytes", "excl_mask")
+        if any(k not in kv for k in need):
+            raise KeyError("missing field")
+        rec = {
+            "idx": int(kv["idx"]),
+            "start": int(kv["start"], 0),
+            "end": int(kv["end"], 0),
+            "pages": int(kv["pages"]),
+            "bytes": int(kv["bytes"]),
+            "excl_mask": int(kv["excl_mask"]),
+        }
+        if any(r["idx"] == rec["idx"]
+               for r in rep["kgsl_secure_run_list"]):
+            rep["kgsl_issues"].append(
+                f"duplicate kgsl_secure_run idx={rec['idx']}")
+        rep["kgsl_secure_run_list"].append(rec)
+    except (KeyError, ValueError):
+        rep["kgsl_issues"].append(ln[:160])
+
+
+def _line_kgsl_scalar(rep, key, val, kv, ln):
+    if key in ("kgsl_driver", "kgsl_status"):
+        rep[key] = val.strip()
+    elif key in ("kgsl_secure_summary", "kgsl_secure_runs"):
+        rep[key] = kv
+
+
+_LINE_HANDLERS = {
+    "end": _line_end,
+    "symbols": _line_kv_store,
+    "resolver_detail": _line_kv_store,
+    "symbol_detail": _line_kv_store,
+    "limits": _line_kv_store,
+    "self": _line_kv_store,
+    "membuf_list_summary": _line_kv_store,
+    "membuf_xa_summary": _line_kv_store,
+    "membuf_current_vmid": _line_kv_store,
+    "iommu_summary": _line_kv_store,
+    "iommu_page_pool_count": _line_kv_store,
+    "exclude": _line_exclude,
+    "membuf_sgl_truncated": _line_note,
+    "membuf_list_truncated": _line_note,
+    "membuf_list_anomaly": _line_note,
+    "membuf_xa_anomaly": _line_note,
+    "kgsl_error": _line_note,
+    "report": _line_note,
+    "membuf_list": _line_membuf_list,
+    "membuf_vmid": _line_membuf_vmid,
+    "membuf_sgl": _line_membuf_sgl,
+    "membuf_sgl_cov": _line_membuf_sgl_cov,
+    "membuf_xa": _line_membuf_xa,
+    "membuf_xa_vmid": _line_membuf_xa_vmid,
+    "membuf_sgt": _line_membuf_sgt,
+    "iommu_pool_alloc": _line_iommu_pool_alloc,
+    "iommu_pool_page": _line_iommu_pool_page,
+    "iommu_pool_pfn_dump": _line_iommu_pfn_dump,
+    "iommu_bucket": _line_iommu_bucket,
+    "iommu_bucket_overflow": _line_iommu_misc,
+    "iommu_pool": _line_iommu_misc,
+    "kgsl_global_diag": _line_kgsl_diag,
+    "kgsl_global": _line_kgsl_global,
+    "kgsl_secure_bucket": _line_kgsl_secure_bucket,
+    "kgsl_secure_run": _line_kgsl_secure_run,
+    "kgsl_driver": _line_kgsl_scalar,
+    "kgsl_status": _line_kgsl_scalar,
+    "kgsl_secure_summary": _line_kgsl_scalar,
+    "kgsl_secure_runs": _line_kgsl_scalar,
+}
+
+
+def parse_report(text: str) -> dict:
+    lines = [ln.rstrip("\r\n") for ln in text.splitlines()]
+    rep = _new_report(lines)
     for raw in lines:
         ln = raw.strip()
-        if not ln:
-            continue
-        if ln.startswith("#"):
+        if not ln or ln.startswith("#"):
             continue
         if "=" not in ln:
             rep["unknown_lines"].append(ln[:120])
             continue
         key, val = ln.split("=", 1)
         kv = parse_kv(val)
-        if key == "end":
-            if val.strip() == "1":
-                rep["end_seen"] = True
-        elif key == "symbols":
-            rep["symbols"] = kv
-        elif key == "resolver_detail":
-            rep["resolver_detail"] = kv
-        elif key == "symbol_detail":
-            if "name" in kv:
-                rep["symbol_details"][kv["name"]] = kv
-            else:
-                rep["unknown_lines"].append(ln[:120])
-        elif key == "exclude":
-            # value uses name:lo-hi comma-separated
-            for part in val.split(","):
-                if ":" in part and "-" in part:
-                    nm, rng = part.split(":", 1)
-                    lo_s, hi_s = rng.split("-", 1)
-                    try:
-                        rep["exclude_defs"][nm] = (int(lo_s, 16),
-                                                   int(hi_s, 16))
-                    except ValueError:
-                        rep["unknown_lines"].append(ln[:120])
-        elif key == "limits":
-            rep["limits"] = kv
-        elif key == "self":
-            rep["self"] = kv
-        elif key == "membuf_list":
-            if "obj" in kv:
-                try:
-                    obj = int(kv["obj"])
-                except ValueError:
-                    rep["anomaly_lines"].append(ln[:160])
-                    continue
-                entry = {
-                    "obj": obj,
-                    "handle": int(kv.get("handle", "0")),
-                    "handle_hex": kv.get("handle_hex", ""),
-                    "state": kv.get("state", ""),
-                    "cur_perm": kv.get("cur_perm", ""),
-                    "size": int(kv.get("size", "0")),
-                    "nvmids": int(kv.get("nvmids", "0")),
-                    "max_vmids": int(kv.get("max_vmids", "0")),
-                    "xa_member": int(kv.get("xa_member", "0")),
-                    "truncated": int(kv.get("truncated", "0")),
-                    "vmids": [],
-                    "sgl": [],
-                }
-                rep["list_entries"][obj] = entry
-                rep["list_count"] += 1
-            elif kv.get("unavailable") or "error" in kv:
-                rep["anomaly_lines"].append(ln[:160])
-        elif key == "membuf_vmid":
-            if "obj" in kv:
-                try:
-                    obj = int(kv["obj"])
-                except ValueError:
-                    continue
-                e = rep["list_entries"].get(obj)
-                if e is not None:
-                    e["vmids"].append({
-                        "idx": int(kv.get("idx", "0")),
-                        "vmid": int(kv.get("vmid", "0")),
-                        "perm": int(kv.get("perm", "0")),
-                    })
-        elif key == "membuf_sgl":
-            if "pa" in kv and "-" in kv["pa"]:
-                try:
-                    lo_s, hi_s = kv["pa"].split("-", 1)
-                    lo, hi = int(lo_s, 16), int(hi_s, 16)
-                    obj = int(kv.get("obj", "-1"))
-                    rec = {
-                        "obj": obj,
-                        "range": int(kv.get("range", "0")),
-                        "lo": lo,
-                        "hi": hi,
-                        "bytes": int(kv.get("bytes", "0")),
-                        "excl_mask": int(kv.get("excl_mask", "0")),
-                    }
-                    rep["sgl_ranges"].append(rec)
-                    if obj in rep["list_entries"]:
-                        rep["list_entries"][obj]["sgl"].append(rec)
-                except ValueError:
-                    rep["sgl_issues"].append(ln[:160])
-            elif "error" in kv or "chain_unsupported" in kv:
-                rep["sgl_issues"].append(ln[:160])
-            elif "chain_error" in kv:
-                rep["sgl_issues"].append(ln[:160])
-        elif key == "membuf_sgl_cov":
-            try:
-                obj = int(kv["obj"])
-                cov = {
-                    "obj": obj,
-                    "walked_entries": int(kv["walked_entries"]),
-                    "expected_entries": int(kv["expected_entries"]),
-                    "chain_jumps": int(kv.get("chain_jumps", "0")),
-                    "sgl_bytes_sum": int(kv["sgl_bytes_sum"]),
-                    "range_bytes_sum": int(kv["range_bytes_sum"]),
-                    "vmperm_size": int(kv["vmperm_size"]),
-                    "coverage_gap_bytes": int(kv["coverage_gap_bytes"]),
-                    "truncated": int(kv.get("truncated", "0")),
-                    "end_seen": int(kv.get("end_seen", "0")),
-                    "coverage_short": int(kv.get("coverage_short", "0")),
-                }
-                rep["sgl_cov"][obj] = cov
-                if obj in rep["list_entries"]:
-                    rep["list_entries"][obj]["cov"] = cov
-            except (KeyError, ValueError):
-                rep["sgl_issues"].append(ln[:160])
-        elif key == "membuf_sgl_truncated":
-            rep["truncation_lines"].append(ln[:160])
-        elif key == "membuf_list_truncated":
-            rep["truncation_lines"].append(ln[:160])
-        elif key == "membuf_list_anomaly":
-            rep["anomaly_lines"].append(ln[:160])
-        elif key == "membuf_list_summary":
-            rep["membuf_list_summary"] = kv
-        elif key == "membuf_xa":
-            if "key" in kv:
-                try:
-                    key_i = int(kv["key"], 16)
-                    rec = {
-                        "key": key_i,
-                        "handle": int(kv.get("handle", "0")),
-                        "size": int(kv.get("size", "0")),
-                        "nvmids": int(kv.get("nvmids", "0")),
-                        "max_vmids": int(kv.get("max_vmids", "0")),
-                        "truncated": int(kv.get("truncated", "0")),
-                        "match": int(kv.get("match", "0")),
-                        "vmids": [],
-                    }
-                    rep["xa_entries"][key_i] = rec
-                    rep["xa_count"] += 1
-                except ValueError:
-                    rep["sgl_issues"].append(ln[:160])
-            elif "unavailable" in kv or "error" in kv:
-                rep["anomaly_lines"].append(ln[:160])
-        elif key == "membuf_xa_vmid":
-            if "key" in kv:
-                try:
-                    key_i = int(kv["key"], 16)
-                    e = rep["xa_entries"].get(key_i)
-                    if e is not None:
-                        e["vmids"].append({
-                            "idx": int(kv.get("idx", "0")),
-                            "vmid": int(kv.get("vmid", "0")),
-                            "perm": int(kv.get("perm", "0")),
-                        })
-                except ValueError:
-                    pass
-        elif key == "membuf_xa_summary":
-            rep["membuf_xa_summary"] = kv
-        elif key == "membuf_xa_anomaly":
-            rep["anomaly_lines"].append(ln[:160])
-        elif key == "iommu_pool_alloc":
-            if "key" in kv:
-                rep["iommu_allocs"].append(kv)
-            else:
-                rep["anomaly_lines"].append(ln[:160])
-        elif key == "iommu_pool_page":
-            if "key" in kv and "pfn" in kv and "pa" in kv:
-                try:
-                    k = int(kv["key"], 0)
-                    rep["iommu_pages"].setdefault(k, []).append({
-                        "index": int(kv.get("index", "0")),
-                        "vmid": int(kv.get("vmid", "0")),
-                        "pfn": int(kv["pfn"], 16),
-                        "pa": int(kv["pa"], 16),
-                    })
-                except ValueError:
-                    rep["anomaly_lines"].append(ln[:160])
-            else:
-                rep["anomaly_lines"].append(ln[:160])
-        elif key == "iommu_pool_pfn_dump":
-            if "key" in kv:
-                try:
-                    k = int(kv["key"], 0)
-                    rep["iommu_pfn_dumps"][k] = {
-                        "key": k,
-                        "pages": int(kv.get("pages", "0")),
-                        "emitted": int(kv.get("emitted", "0")),
-                        "limit": int(kv.get("limit", "0")),
-                        "complete": int(kv.get("complete", "0")),
-                    }
-                except ValueError:
-                    rep["anomaly_lines"].append(ln[:160])
-            else:
-                rep["anomaly_lines"].append(ln[:160])
-        elif key == "iommu_bucket":
-            try:
-                b = int(kv["bucket"])
-                rep["iommu_buckets"][b] = {
-                    "bucket": b,
-                    "start": int(kv.get("start", "0"), 16),
-                    "size": int(kv.get("size", "0"), 16),
-                    "pages": int(kv.get("pages", "0")),
-                    "bytes": int(kv.get("bytes", "0")),
-                    "excl_mask": int(kv.get("excl_mask", "0")),
-                }
-            except (ValueError, KeyError):
-                rep["anomaly_lines"].append(ln[:160])
-        elif key == "iommu_bucket_overflow":
-            try:
-                rep["iommu_overflow_pages"] = int(kv.get("pages", "0"))
-            except ValueError:
-                pass
-        elif key == "iommu_page_pool_count":
-            rep["iommu_page_pool_count_raw"] = kv.get("raw")
-        elif key == "iommu_summary":
-            rep["iommu_summary"] = kv
-        elif key == "iommu_pool":
-            if "unavailable" in kv or "error" in kv:
-                rep["anomaly_lines"].append(ln[:160])
-        elif key == "membuf_sgt":
-            if "obj" in kv:
-                try:
-                    obj = int(kv["obj"])
-                    if obj in rep["list_entries"]:
-                        rep["list_entries"][obj]["sgt"] = {
-                            "nents": int(kv.get("nents", "0")),
-                            "orig_nents": int(kv.get("orig_nents", "0")),
-                        }
-                except ValueError:
-                    rep["sgl_issues"].append(ln[:160])
-        elif key == "membuf_current_vmid":
-            rep["membuf_current_vmid"] = kv
-        elif key == "kgsl_driver":
-            rep["kgsl_driver"] = val.strip()
-        elif key == "kgsl_status":
-            rep["kgsl_status"] = val.strip()
-        elif key == "kgsl_error":
-            rep["kgsl_issues"].append(ln[:160])
-        elif key == "kgsl_global_diag":
-            m_name = re.search(r"(?:^|\s)name=(.*?)(?=\s+size=)", val)
-            fields = {}
-            if m_name:
-                nm = m_name.group(1).strip()
-                if len(nm) >= 2 and nm[0] == '"' and nm[-1] == '"':
-                    nm = nm[1:-1]
-                prefix = val[:m_name.start()]
-                rest = val[m_name.end():]
-                for tok in (prefix.split() + rest.split()):
-                    if "=" in tok:
-                        k2, v2 = tok.split("=", 1)
-                        fields[k2] = v2
-            else:
-                nm = ""
-                for tok in val.split():
-                    if "=" in tok:
-                        k2, v2 = tok.split("=", 1)
-                        fields[k2] = v2
-            try:
-                rec = {
-                    "idx": int(fields["idx"]),
-                    "name": nm,
-                    "size": int(fields["size"]),
-                    "flags": int(fields["flags"], 0),
-                    "sgt_raw": int(fields["sgt_raw"], 0),
-                }
-                if not nm or any(not (0x20 <= ord(ch) <= 0x7e)
-                                 for ch in nm):
-                    rep["kgsl_issues"].append(ln[:160])
-                else:
-                    rep["kgsl_diags"].append(rec)
-            except (KeyError, ValueError):
-                rep["kgsl_issues"].append(ln[:160])
-        elif key == "kgsl_global":
-            m_name = re.search(r"(?:^|\s)name=(.*?)(?=\s+size=)", val)
-            fields = {}
-            if m_name:
-                nm = m_name.group(1).strip()
-                if len(nm) >= 2 and nm[0] == '"' and nm[-1] == '"':
-                    nm = nm[1:-1]
-                prefix = val[:m_name.start()]
-                rest = val[m_name.end():]
-                for tok in (prefix.split() + rest.split()):
-                    if "=" in tok:
-                        k2, v2 = tok.split("=", 1)
-                        fields[k2] = v2
-            else:
-                nm = ""
-                for tok in val.split():
-                    if "=" in tok:
-                        k2, v2 = tok.split("=", 1)
-                        fields[k2] = v2
-            try:
-                rec = {
-                    "idx": int(fields["idx"]),
-                    "name": nm,
-                    "size": int(fields["size"]),
-                    "flags": int(fields["flags"], 0),
-                    "secure": int(fields["secure"]),
-                    "nents": int(fields["nents"]),
-                    "walked": int(fields["walked"]),
-                    "bytes_sum": int(fields["bytes_sum"]),
-                    "gap": int(fields["gap"]),
-                    "sgt_null": int(fields.get("sgt_null", "0")),
-                    "has_sgt_null": "sgt_null" in fields,
-                }
-                for opt in ("orig_nents", "chain_jumps", "pages"):
-                    if opt in fields:
-                        rec[opt] = int(fields[opt])
-                if not nm or any(not (0x20 <= ord(ch) <= 0x7e)
-                                 for ch in nm):
-                    rep["kgsl_issues"].append(ln[:160])
-                rep["kgsl_globals"].append(rec)
-            except (KeyError, ValueError):
-                rep["kgsl_issues"].append(ln[:160])
-        elif key == "kgsl_secure_bucket":
-            try:
-                b = int(kv["bucket"])
-                rec = {
-                    "bucket": b,
-                    "start": int(kv["start"], 16),
-                    "size": int(kv["size"], 16),
-                    "pages": int(kv["pages"]),
-                    "bytes": int(kv["bytes"]),
-                    "excl_mask": int(kv["excl_mask"]),
-                }
-                if b in rep["kgsl_secure_buckets"]:
-                    rep["kgsl_issues"].append(
-                        f"duplicate kgsl_secure_bucket bucket={b}")
-                rep["kgsl_secure_buckets"][b] = rec
-            except (KeyError, ValueError):
-                rep["kgsl_issues"].append(ln[:160])
-        elif key == "kgsl_secure_summary":
-            rep["kgsl_secure_summary"] = kv
-        elif key == "kgsl_secure_runs":
-            rep["kgsl_secure_runs"] = kv
-        elif key == "kgsl_secure_run":
-            try:
-                need = ("idx", "start", "end", "pages", "bytes",
-                        "excl_mask")
-                if any(k not in kv for k in need):
-                    raise KeyError("missing field")
-                rec = {
-                    "idx": int(kv["idx"]),
-                    "start": int(kv["start"], 0),
-                    "end": int(kv["end"], 0),
-                    "pages": int(kv["pages"]),
-                    "bytes": int(kv["bytes"]),
-                    "excl_mask": int(kv["excl_mask"]),
-                }
-                if any(r["idx"] == rec["idx"]
-                       for r in rep["kgsl_secure_run_list"]):
-                    rep["kgsl_issues"].append(
-                        f"duplicate kgsl_secure_run idx={rec['idx']}")
-                rep["kgsl_secure_run_list"].append(rec)
-            except (KeyError, ValueError):
-                rep["kgsl_issues"].append(ln[:160])
-        elif key in ("report",):
-            pass
-        else:
+        handler = _LINE_HANDLERS.get(key)
+        if handler is None:
             rep["unknown_lines"].append(ln[:120])
+        else:
+            handler(rep, key, val, kv, ln)
     return rep
 
 
-def report_complete(rep: dict) -> tuple[bool, list[str]]:
+def _complete_basic_reasons(rep, is_v13):
     reasons = []
-    version = str(rep["self"].get("version", ""))
-    is_v13 = version.startswith("1.3.")
-    is_v131 = version.startswith(("1.3.1", "1.3.2"))
-    is_v132 = version.startswith("1.3.2")
     if not rep["header_ok"]:
         reasons.append("missing module header")
     if not rep["end_seen"]:
@@ -518,6 +579,11 @@ def report_complete(rep: dict) -> tuple[bool, list[str]]:
         reasons.append(f"{len(rep['truncation_lines'])} truncation lines")
     if rep["iommu_overflow_pages"]:
         reasons.append("iommu bucket overflow")
+    return reasons
+
+
+def _complete_consistency_reasons(rep):
+    reasons = []
     for e in rep["list_entries"].values():
         if e["truncated"]:
             reasons.append(f"vmperm obj={e['obj']} vmid list truncated")
@@ -538,12 +604,10 @@ def report_complete(rep: dict) -> tuple[bool, list[str]]:
             reasons.append("iommu summary bad!=0")
         if int(rep["iommu_summary"].get("truncated", "0")) != 0:
             reasons.append("iommu summary truncated")
-    # Cross-check exclude definitions against frozen safe.dtb values.
     for nm, lo, hi, _mask in EXCLUDES:
         got = rep["exclude_defs"].get(nm)
         if got != (lo, hi):
             reasons.append(f"exclude {nm} mismatch: {got} vs {(lo, hi)}")
-    # xa/list consistency
     list_handles = {e["handle"] for e in rep["list_entries"].values()}
     for key, e in rep["xa_entries"].items():
         if e["match"] != 1:
@@ -554,17 +618,14 @@ def report_complete(rep: dict) -> tuple[bool, list[str]]:
         h = e["handle"]
         if h != -1 and e["xa_member"] != 1:
             reasons.append(f"list handle {h} not matched in vmperm_xa")
-    # If any list handle is present in xa, the counts should agree.
     if rep["xa_count"] and not rep["truncation_lines"]:
         xa_handles = {e["handle"] for e in rep["xa_entries"].values()}
         if xa_handles != (list_handles - {-1}):
             reasons.append("vmperm_xa handle set != vmperm_list handles(-1)")
+    return reasons
 
-    # v1.2 strict SGL coverage accounting.  Every vmperm_list object must
-    # have a membuf_sgl_cov line proving that the walk consumed all
-    # orig_nents entries, summed to the vmperm size, and that the printed
-    # merged ranges cover exactly the same bytes.  Old v1.1 reports lack
-    # these lines and therefore remain fail-closed incomplete.
+
+def _sgl_coverage_issues(rep):
     cov_issues = []
     missing_cov = []
     for obj, e in rep["list_entries"].items():
@@ -609,16 +670,111 @@ def report_complete(rep: dict) -> tuple[bool, list[str]]:
     if extra_cov:
         cov_issues.append(
             f"membuf_sgl_cov for unknown objects: {extra_cov[:8]}")
+    return cov_issues
 
-    # v1.2 exact PFN dump for qcom_iommu_util page_pool_xa when <= limit.
-    # For v1.2 reports every allocator must carry an iommu_pool_pfn_dump
-    # line; when complete=1 the exact page list must match the summary and
-    # the 256 MiB bucket histogram.
-    is_v12 = version.startswith(("1.2.", "1.3."))
-    exact_bucket_pages = {}
-    exact_total = 0
-    all_exact_complete = True
-    alloc_by_key = {}
+
+def _iommu_exact_dump_issues(rep, k, kv, dump, plist, pages, vmid,
+                             cov_issues, state):
+    if dump["complete"] != 1 or dump["emitted"] != pages:
+        cov_issues.append(
+            f"iommu key={k} dump incomplete "
+            f"(pages={pages} emitted={dump['emitted']} "
+            f"complete={dump['complete']})")
+    if len(plist) != pages:
+        cov_issues.append(
+            f"iommu key={k} exact page lines={len(plist)} != {pages}")
+    seen_idx = set()
+    for p in plist:
+        if p["vmid"] != vmid:
+            cov_issues.append(
+                f"iommu key={k} page vmid={p['vmid']} != {vmid}")
+            break
+        if p["index"] in seen_idx:
+            cov_issues.append(
+                f"iommu key={k} duplicate page index={p['index']}")
+            break
+        seen_idx.add(p["index"])
+        if p["pa"] != (p["pfn"] << 12):
+            cov_issues.append(f"iommu key={k} page pfn/pa mismatch")
+            break
+        b = p["pa"] >> BUCKET_SHIFT
+        pages_bucket = state["exact_bucket_pages"]
+        pages_bucket[b] = pages_bucket.get(b, 0) + 1
+        state["exact_total"] += 1
+    if pages and plist:
+        pmin = min(p["pfn"] for p in plist)
+        pmax = max(p["pfn"] for p in plist)
+        try:
+            if pmin != int(kv.get("pfn_min", "0"), 16):
+                cov_issues.append(
+                    f"iommu key={k} exact pfn_min mismatch")
+            if pmax != int(kv.get("pfn_max", "0"), 16):
+                cov_issues.append(
+                    f"iommu key={k} exact pfn_max mismatch")
+        except ValueError:
+            cov_issues.append(f"iommu key={k} bad pfn min/max")
+
+
+def _iommu_one_alloc_issues(rep, k, kv, is_v12, cov_issues, state):
+    try:
+        pages = int(kv.get("pages", "0"))
+        vmid = int(kv.get("vmid", "0"))
+    except ValueError:
+        cov_issues.append(f"bad iommu_pool_alloc fields key={k}")
+        return
+    dump = rep["iommu_pfn_dumps"].get(k)
+    if dump is None:
+        if is_v12:
+            cov_issues.append(f"missing iommu_pool_pfn_dump key={k}")
+        return
+    if dump["pages"] != pages:
+        cov_issues.append(
+            f"iommu key={k} dump pages={dump['pages']} != {pages}")
+    plist = rep["iommu_pages"].get(k, [])
+    if pages <= dump["limit"]:
+        _iommu_exact_dump_issues(
+            rep, k, kv, dump, plist, pages, vmid, cov_issues, state)
+    else:
+        state["all_exact_complete"] = False
+        if dump["complete"] != 0 or dump["emitted"] != 0:
+            cov_issues.append(
+                f"iommu key={k} over-limit dump not marked incomplete")
+        if plist:
+            cov_issues.append(
+                f"iommu key={k} over-limit dump has page lines")
+
+
+def _iommu_bucket_summary_issues(rep, state, cov_issues):
+    if state["all_exact_complete"] and rep["iommu_pfn_dumps"]:
+        if len(rep["iommu_pfn_dumps"]) != len(state["alloc_by_key"]):
+            state["all_exact_complete"] = False
+    if not (state["all_exact_complete"] and state["exact_total"]):
+        return
+    for b, cnt in sorted(state["exact_bucket_pages"].items()):
+        got = rep["iommu_buckets"].get(b)
+        if not got or got["pages"] != cnt:
+            cov_issues.append(
+                f"iommu exact page bucket {b} count={cnt} "
+                f"!= bucket histogram")
+    if rep["iommu_summary"]:
+        try:
+            if int(rep["iommu_summary"].get("pages", "0")) != state["exact_total"]:
+                cov_issues.append(
+                    f"iommu exact pages={state['exact_total']} "
+                    f"!= summary pages")
+        except ValueError:
+            cov_issues.append("bad iommu_summary pages")
+
+
+def _iommu_coverage_issues(rep, is_v12):
+    cov_issues = []
+    state = {
+        "exact_bucket_pages": {},
+        "exact_total": 0,
+        "all_exact_complete": True,
+        "alloc_by_key": {},
+    }
+    alloc_by_key = state["alloc_by_key"]
     for kv in rep["iommu_allocs"]:
         try:
             k = int(kv.get("key", "0"), 0)
@@ -626,410 +782,366 @@ def report_complete(rep: dict) -> tuple[bool, list[str]]:
         except ValueError:
             cov_issues.append(f"bad iommu_pool_alloc key: {kv}")
     for k, kv in alloc_by_key.items():
-        try:
-            pages = int(kv.get("pages", "0"))
-            vmid = int(kv.get("vmid", "0"))
-        except ValueError:
-            cov_issues.append(f"bad iommu_pool_alloc fields key={k}")
-            continue
-        dump = rep["iommu_pfn_dumps"].get(k)
-        if dump is None:
-            if is_v12:
-                cov_issues.append(f"missing iommu_pool_pfn_dump key={k}")
-            continue
-        if dump["pages"] != pages:
-            cov_issues.append(
-                f"iommu key={k} dump pages={dump['pages']} != {pages}")
-        plist = rep["iommu_pages"].get(k, [])
-        if pages <= dump["limit"]:
-            if dump["complete"] != 1 or dump["emitted"] != pages:
-                cov_issues.append(
-                    f"iommu key={k} dump incomplete "
-                    f"(pages={pages} emitted={dump['emitted']} "
-                    f"complete={dump['complete']})")
-            if len(plist) != pages:
-                cov_issues.append(
-                    f"iommu key={k} exact page lines={len(plist)} != {pages}")
-            seen_idx = set()
-            for p in plist:
-                if p["vmid"] != vmid:
-                    cov_issues.append(
-                        f"iommu key={k} page vmid={p['vmid']} != {vmid}")
-                    break
-                if p["index"] in seen_idx:
-                    cov_issues.append(
-                        f"iommu key={k} duplicate page index={p['index']}")
-                    break
-                seen_idx.add(p["index"])
-                if p["pa"] != (p["pfn"] << 12):
-                    cov_issues.append(
-                        f"iommu key={k} page pfn/pa mismatch")
-                    break
-                b = p["pa"] >> BUCKET_SHIFT
-                exact_bucket_pages[b] = exact_bucket_pages.get(b, 0) + 1
-                exact_total += 1
-            if pages and plist:
-                pmin = min(p["pfn"] for p in plist)
-                pmax = max(p["pfn"] for p in plist)
-                try:
-                    if pmin != int(kv.get("pfn_min", "0"), 16):
-                        cov_issues.append(
-                            f"iommu key={k} exact pfn_min mismatch")
-                    if pmax != int(kv.get("pfn_max", "0"), 16):
-                        cov_issues.append(
-                            f"iommu key={k} exact pfn_max mismatch")
-                except ValueError:
-                    cov_issues.append(f"iommu key={k} bad pfn min/max")
+        _iommu_one_alloc_issues(rep, k, kv, is_v12, cov_issues, state)
+    _iommu_bucket_summary_issues(rep, state, cov_issues)
+    return cov_issues
+
+
+def _kgsl_global_reasons(rep, sym, is_v131):
+    reasons = []
+    if rep.get("kgsl_driver") != "ok":
+        reasons.append(f"kgsl_driver={rep.get('kgsl_driver')!r}")
+    if sym.get("kgsl_driver") != "ok":
+        reasons.append(f"symbol kgsl_driver={sym.get('kgsl_driver')!r}")
+    if rep.get("kgsl_status") != "OK":
+        reasons.append(f"kgsl_status={rep.get('kgsl_status')!r}")
+    kgsl_globals = rep["kgsl_globals"]
+    seen_idx = set()
+    secure_globals_calc = 0
+    secure_pages_calc = 0
+    if not kgsl_globals:
+        reasons.append("missing kgsl_global lines")
+    for g in kgsl_globals:
+        gi = g["idx"]
+        if gi in seen_idx:
+            reasons.append(f"duplicate kgsl_global idx={gi}")
+        seen_idx.add(gi)
+        if g["size"] <= 0 or (g["size"] & 0xfff):
+            reasons.append(
+                f"kgsl idx={gi} size={g['size']} not 4KiB aligned >0")
+        if is_v131 and not g.get("has_sgt_null"):
+            reasons.append(
+                f"kgsl idx={gi} missing sgt_null field (v1.3.1)")
+        sgt_null = g.get("sgt_null", 0)
+        if sgt_null not in (0, 1):
+            reasons.append(f"kgsl idx={gi} sgt_null={sgt_null} invalid")
+        if g["secure"] != (1 if (g["flags"] & 0x10) else 0):
+            reasons.append(
+                f"kgsl idx={gi} secure={g['secure']} "
+                f"flags=0x{g['flags']:x}")
+        if sgt_null == 1:
+            if g["secure"]:
+                reasons.append(f"kgsl idx={gi} secure global sgt_null=1")
+            if g["nents"] != 0 or g["walked"] != 0:
+                reasons.append(
+                    f"kgsl idx={gi} sgt_null=1 but nents/walked nonzero")
+            if g["bytes_sum"] != 0:
+                reasons.append(
+                    f"kgsl idx={gi} sgt_null=1 bytes_sum="
+                    f"{g['bytes_sum']} != 0")
+            if g["gap"] != 0:
+                reasons.append(f"kgsl idx={gi} sgt_null=1 gap={g['gap']}")
+            if "pages" in g and g["pages"] != 0:
+                reasons.append(
+                    f"kgsl idx={gi} sgt_null=1 pages={g['pages']}")
         else:
-            all_exact_complete = False
-            if dump["complete"] != 0 or dump["emitted"] != 0:
-                cov_issues.append(
-                    f"iommu key={k} over-limit dump not marked incomplete")
-            if plist:
-                cov_issues.append(
-                    f"iommu key={k} over-limit dump has page lines")
-    if all_exact_complete and rep["iommu_pfn_dumps"]:
-        if len(rep["iommu_pfn_dumps"]) != len(alloc_by_key):
-            all_exact_complete = False
-    if all_exact_complete and exact_total:
-        for b, cnt in sorted(exact_bucket_pages.items()):
-            got = rep["iommu_buckets"].get(b)
-            if not got or got["pages"] != cnt:
-                cov_issues.append(
-                    f"iommu exact page bucket {b} count={cnt} "
-                    f"!= bucket histogram")
-        if rep["iommu_summary"]:
-            try:
-                if int(rep["iommu_summary"].get("pages", "0")) != exact_total:
-                    cov_issues.append(
-                        f"iommu exact pages={exact_total} != summary pages")
-            except ValueError:
-                cov_issues.append("bad iommu_summary pages")
+            if g["gap"] != 0:
+                reasons.append(f"kgsl idx={gi} gap={g['gap']}")
+            if g["bytes_sum"] != g["size"]:
+                reasons.append(
+                    f"kgsl idx={gi} bytes_sum={g['bytes_sum']} "
+                    f"!= size={g['size']}")
+            if g["walked"] != g["nents"]:
+                reasons.append(
+                    f"kgsl idx={gi} walked={g['walked']} "
+                    f"!= nents={g['nents']}")
+            if "orig_nents" in g and g["orig_nents"] != g["nents"]:
+                reasons.append(
+                    f"kgsl idx={gi} orig_nents={g['orig_nents']} "
+                    f"!= nents={g['nents']}")
+        if g["secure"]:
+            secure_globals_calc += 1
+            secure_pages_calc += g["size"] >> 12
+        if sgt_null == 0 and "pages" in g and \
+                g["pages"] != (g["size"] >> 12):
+            reasons.append(
+                f"kgsl idx={gi} pages={g['pages']} "
+                f"!= size/4096={g['size'] >> 12}")
+    if secure_globals_calc < 1:
+        reasons.append("kgsl secure_globals=0 (fail-closed)")
+    if secure_pages_calc < 1:
+        reasons.append("kgsl secure pages=0 (fail-closed)")
+    return reasons, secure_globals_calc, secure_pages_calc
+
+
+def _kgsl_bucket_reasons(rep, kb, total_pages, total_bytes, reasons):
+    sum_bpages = 0
+    sum_bbytes = 0
+    for b, rec in kb.items():
+        if not (0 <= b < 256):
+            reasons.append(f"kgsl bucket out of range: {b}")
+            continue
+        if rec["start"] != (b << BUCKET_SHIFT):
+            reasons.append(f"kgsl bucket={b} start=0x{rec['start']:x}")
+        if rec["size"] != BUCKET_SIZE:
+            reasons.append(f"kgsl bucket={b} size=0x{rec['size']:x}")
+        if rec["pages"] <= 0:
+            reasons.append(f"kgsl bucket={b} pages={rec['pages']}")
+        if rec["bytes"] != rec["pages"] * 4096:
+            reasons.append(f"kgsl bucket={b} bytes!=pages*4096")
+        exp_mask = 0
+        blo = b << BUCKET_SHIFT
+        bhi = blo + BUCKET_SIZE
+        for _nm, elo, ehi, bit in EXCLUDES:
+            if blo < ehi and bhi > elo:
+                exp_mask |= bit
+        if rec["excl_mask"] != exp_mask:
+            reasons.append(
+                f"kgsl bucket={b} excl_mask={rec['excl_mask']} "
+                f"expected={exp_mask}")
+        sum_bpages += rec["pages"]
+        sum_bbytes += rec["bytes"]
+    if sum_bpages != total_pages:
+        reasons.append(
+            f"kgsl bucket pages sum={sum_bpages} != total_pages={total_pages}")
+    if sum_bbytes != total_bytes:
+        reasons.append(
+            f"kgsl bucket bytes sum={sum_bbytes} != total_bytes={total_bytes}")
+
+
+def _kgsl_runs_summary_reasons(rep, total_pages, total_bytes, reasons):
+    runs = rep["kgsl_secure_runs"]
+    if not runs:
+        reasons.append("missing kgsl_secure_runs")
+        return
+    try:
+        rc = int(runs["count"])
+        if rc < 1 or rc > total_pages:
+            reasons.append(
+                f"kgsl runs count={rc} invalid for pages={total_pages}")
+        if "pages" in runs and int(runs["pages"]) != total_pages:
+            reasons.append("kgsl runs pages mismatch")
+        if "bytes" in runs and int(runs["bytes"]) != total_bytes:
+            reasons.append("kgsl runs bytes mismatch")
+        if "max_run_pages" in runs and "max_run_bytes" in runs:
+            if int(runs["max_run_bytes"]) != int(runs["max_run_pages"]) * 4096:
+                reasons.append("kgsl max run bytes mismatch")
+    except (KeyError, ValueError):
+        reasons.append("kgsl_secure_runs unparsable")
+
+
+def _kgsl_summary_reasons(rep, kgsl_globals, secure_globals_calc,
+                          secure_pages_calc):
+    reasons = []
+    ks = rep["kgsl_secure_summary"]
+    if not ks:
+        reasons.append("missing kgsl_secure_summary")
+        return reasons
+    need = ("globals", "secure_globals", "total_pages", "total_bytes",
+            "bucket_count", "in_excl_84a", "in_excl_880", "in_excl_8c",
+            "in_excl_bc", "in_baseline_safe", "bad", "truncated")
+    parsed = {}
+    for k in need:
+        try:
+            parsed[k] = int(ks[k])
+        except (KeyError, ValueError):
+            reasons.append(f"kgsl summary bad/missing {k}")
+    if len(parsed) != len(need):
+        return reasons
+    if parsed["bad"] != 0:
+        reasons.append(f"kgsl summary bad={parsed['bad']}")
+    if parsed["truncated"] != 0:
+        reasons.append(f"kgsl summary truncated={parsed['truncated']}")
+    if parsed["globals"] != len(kgsl_globals):
+        reasons.append(
+            f"kgsl summary globals={parsed['globals']} "
+            f"!= kgsl_global lines={len(kgsl_globals)}")
+    if parsed["secure_globals"] != secure_globals_calc:
+        reasons.append(
+            f"kgsl summary secure_globals={parsed['secure_globals']} "
+            f"!= {secure_globals_calc}")
+    if parsed["total_pages"] != secure_pages_calc:
+        reasons.append(
+            f"kgsl summary total_pages={parsed['total_pages']} "
+            f"!= secure global pages={secure_pages_calc}")
+    if parsed["total_bytes"] != parsed["total_pages"] * 4096:
+        reasons.append("kgsl summary total_bytes != pages*4096")
+    excl_sum = (parsed["in_excl_84a"] + parsed["in_excl_880"] +
+                parsed["in_excl_8c"] + parsed["in_excl_bc"] +
+                parsed["in_baseline_safe"])
+    if any(parsed[k] < 0 for k in
+           ("in_excl_84a", "in_excl_880", "in_excl_8c",
+            "in_excl_bc", "in_baseline_safe")):
+        reasons.append("kgsl summary negative exclusion count")
+    if excl_sum != parsed["total_pages"]:
+        reasons.append(
+            f"kgsl excl+baseline={excl_sum} "
+            f"!= total_pages={parsed['total_pages']}")
+    kb = rep["kgsl_secure_buckets"]
+    if parsed["bucket_count"] != len(kb):
+        reasons.append(
+            f"kgsl summary bucket_count={parsed['bucket_count']} "
+            f"!= buckets={len(kb)}")
+    _kgsl_bucket_reasons(rep, kb, parsed["total_pages"],
+                         parsed["total_bytes"], reasons)
+    _kgsl_runs_summary_reasons(
+        rep, parsed["total_pages"], parsed["total_bytes"], reasons)
+    return reasons
+
+
+def _kgsl_v13_reasons(rep, sym, is_v131):
+    reasons, sgc, spc = _kgsl_global_reasons(rep, sym, is_v131)
+    reasons.extend(_kgsl_summary_reasons(rep, rep["kgsl_globals"], sgc, spc))
+    return reasons
+
+
+def _collect_kgsl_run_list(run_list, reasons):
+    prev_end = -1
+    seen_run_idx = set()
+    sum_run_pages = 0
+    sum_run_bytes = 0
+    max_run_pages = 0
+    run_bucket_pages = {}
+    run_excl_pages = {1: 0, 2: 0, 4: 0, 8: 0, 0: 0}
+    for pos, r in enumerate(run_list):
+        ri = r["idx"]
+        if ri in seen_run_idx:
+            reasons.append(f"duplicate kgsl_secure_run idx={ri}")
+        if ri != pos:
+            reasons.append(
+                f"kgsl_secure_run idx={ri} out of order (position={pos})")
+        seen_run_idx.add(ri)
+        start, end = r["start"], r["end"]
+        pages, rbytes, mask = r["pages"], r["bytes"], r["excl_mask"]
+        if start % 4096 or end % 4096:
+            reasons.append(
+                f"kgsl_secure_run idx={ri} not 4KiB aligned "
+                f"start=0x{start:x} end=0x{end:x}")
+        if pages <= 0:
+            reasons.append(
+                f"kgsl_secure_run idx={ri} pages={pages} invalid")
+        if end <= start or rbytes != end - start:
+            reasons.append(
+                f"kgsl_secure_run idx={ri} end-start={end - start} "
+                f"!= bytes={rbytes}")
+        if rbytes != pages * 4096:
+            reasons.append(
+                f"kgsl_secure_run idx={ri} bytes={rbytes} "
+                f"!= pages*4096={pages * 4096}")
+        if start < prev_end:
+            reasons.append(
+                f"kgsl_secure_run idx={ri} overlapping or "
+                f"unsorted start=0x{start:x} prev_end=0x{prev_end:x}")
+        prev_end = end
+        exp_mask = 0
+        for _nm, elo, ehi, bit in EXCLUDES:
+            if start < ehi and end > elo:
+                exp_mask |= bit
+        if mask != exp_mask:
+            reasons.append(
+                f"kgsl_secure_run idx={ri} excl_mask={mask} "
+                f"expected={exp_mask}")
+        sum_run_pages += pages
+        sum_run_bytes += rbytes
+        if pages > max_run_pages:
+            max_run_pages = pages
+        if start % 4096 == 0 and end > start:
+            for pa in range(start, end, 4096):
+                b = pa >> BUCKET_SHIFT
+                run_bucket_pages[b] = run_bucket_pages.get(b, 0) + 1
+                pm = 0
+                for _nm, elo, ehi, bit in EXCLUDES:
+                    if pa < ehi and pa + 4096 > elo:
+                        pm |= bit
+                run_excl_pages[pm] = run_excl_pages.get(pm, 0) + 1
+    return {
+        "sum_run_pages": sum_run_pages,
+        "sum_run_bytes": sum_run_bytes,
+        "max_run_pages": max_run_pages,
+        "run_bucket_pages": run_bucket_pages,
+        "run_excl_pages": run_excl_pages,
+    }
+
+
+def _kgsl_v132_run_summary_reasons(rep, stats, reasons):
+    ks = rep["kgsl_secure_summary"]
+    if not ks:
+        reasons.append("missing kgsl_secure_summary for v1.3.2 runs")
+    else:
+        try:
+            tp = int(ks["total_pages"])
+            tb = int(ks["total_bytes"])
+            if stats["sum_run_pages"] != tp:
+                reasons.append(
+                    f"kgsl run pages sum={stats['sum_run_pages']} "
+                    f"!= total_pages={tp}")
+            if stats["sum_run_bytes"] != tb:
+                reasons.append(
+                    f"kgsl run bytes sum={stats['sum_run_bytes']} "
+                    f"!= total_bytes={tb}")
+            exp_excl = {
+                "in_excl_84a": stats["run_excl_pages"].get(1, 0),
+                "in_excl_880": stats["run_excl_pages"].get(2, 0),
+                "in_excl_8c": stats["run_excl_pages"].get(4, 0),
+                "in_excl_bc": stats["run_excl_pages"].get(8, 0),
+                "in_baseline_safe": stats["run_excl_pages"].get(0, 0),
+            }
+            for k, v in exp_excl.items():
+                if int(ks.get(k, "-1")) != v:
+                    reasons.append(
+                        f"kgsl summary {k}={ks.get(k)} != runs={v}")
+        except (KeyError, ValueError):
+            reasons.append("kgsl summary unparsable for v1.3.2 runs")
+    runs_sum = rep["kgsl_secure_runs"]
+    if runs_sum:
+        try:
+            if int(runs_sum["count"]) != len(rep["kgsl_secure_run_list"]):
+                reasons.append(
+                    f"kgsl runs count={runs_sum['count']} "
+                    f"!= kgsl_secure_run lines="
+                    f"{len(rep['kgsl_secure_run_list'])}")
+            if "max_run_pages" in runs_sum and \
+                    int(runs_sum["max_run_pages"]) != stats["max_run_pages"]:
+                reasons.append(
+                    f"kgsl runs max_run_pages={runs_sum['max_run_pages']} "
+                    f"!= run list max={stats['max_run_pages']}")
+        except (KeyError, ValueError):
+            reasons.append("kgsl_secure_runs summary unparsable for v1.3.2")
+    kb = rep["kgsl_secure_buckets"]
+    if kb:
+        if len(kb) != len(stats["run_bucket_pages"]):
+            reasons.append(
+                f"kgsl bucket count={len(kb)} != "
+                f"run list buckets={len(stats['run_bucket_pages'])}")
+        for b, rec in kb.items():
+            if rec["pages"] != stats["run_bucket_pages"].get(b, 0):
+                reasons.append(
+                    f"kgsl bucket={b} pages={rec['pages']} "
+                    f"!= run list pages="
+                    f"{stats['run_bucket_pages'].get(b, 0)}")
+
+
+def _kgsl_v132_reasons(rep):
+    reasons = []
+    run_list = rep["kgsl_secure_run_list"]
+    if not run_list:
+        reasons.append("missing kgsl_secure_run lines (v1.3.2)")
+        return reasons
+    stats = _collect_kgsl_run_list(run_list, reasons)
+    _kgsl_v132_run_summary_reasons(rep, stats, reasons)
+    return reasons
+
+
+def report_complete(rep: dict) -> tuple[bool, list[str]]:
+    reasons = []
+    version = str(rep["self"].get("version", ""))
+    is_v13 = version.startswith("1.3.")
+    is_v131 = version.startswith(("1.3.1", "1.3.2"))
+    is_v132 = version.startswith("1.3.2")
+    reasons.extend(_complete_basic_reasons(rep, is_v13))
+    reasons.extend(_complete_consistency_reasons(rep))
+    cov_issues = _sgl_coverage_issues(rep)
+    cov_issues.extend(_iommu_coverage_issues(rep, version.startswith(
+        ("1.2.", "1.3."))))
     rep["coverage_issues"] = cov_issues
     if cov_issues:
         reasons.append(
             f"{len(cov_issues)} SGL/IOMMU coverage issues: " +
             "; ".join(cov_issues[:6]))
-
-    # v1.3 fail-closed KGSL global secure enumeration gates.  v1.2 reports
-    # have no kgsl_* lines and remain accepted by the v1.2 rules above.
     if is_v13:
-        if rep.get("kgsl_driver") != "ok":
-            reasons.append(f"kgsl_driver={rep.get('kgsl_driver')!r}")
-        if sym.get("kgsl_driver") != "ok":
-            reasons.append(
-                f"symbol kgsl_driver={sym.get('kgsl_driver')!r}")
-        if rep.get("kgsl_status") != "OK":
-            reasons.append(f"kgsl_status={rep.get('kgsl_status')!r}")
-        kgsl_globals = rep["kgsl_globals"]
-        seen_idx = set()
-        secure_globals_calc = 0
-        secure_pages_calc = 0
-        if not kgsl_globals:
-            reasons.append("missing kgsl_global lines")
-        for g in kgsl_globals:
-            gi = g["idx"]
-            if gi in seen_idx:
-                reasons.append(f"duplicate kgsl_global idx={gi}")
-            seen_idx.add(gi)
-            if g["size"] <= 0 or (g["size"] & 0xfff):
-                reasons.append(
-                    f"kgsl idx={gi} size={g['size']} not 4KiB aligned >0")
-            if is_v131 and not g.get("has_sgt_null"):
-                reasons.append(
-                    f"kgsl idx={gi} missing sgt_null field (v1.3.1)")
-            sgt_null = g.get("sgt_null", 0)
-            if sgt_null not in (0, 1):
-                reasons.append(f"kgsl idx={gi} sgt_null={sgt_null} invalid")
-            if g["secure"] != (1 if (g["flags"] & 0x10) else 0):
-                reasons.append(
-                    f"kgsl idx={gi} secure={g['secure']} "
-                    f"flags=0x{g['flags']:x}")
-            if sgt_null == 1:
-                # Only non-secure fixed/MMIO/carveout globals may have no
-                # sgt.  Secure globals with sgt_null are fail-closed.
-                if g["secure"]:
-                    reasons.append(
-                        f"kgsl idx={gi} secure global sgt_null=1")
-                if g["nents"] != 0 or g["walked"] != 0:
-                    reasons.append(
-                        f"kgsl idx={gi} sgt_null=1 but nents/walked nonzero")
-                if g["bytes_sum"] != 0:
-                    reasons.append(
-                        f"kgsl idx={gi} sgt_null=1 bytes_sum="
-                        f"{g['bytes_sum']} != 0")
-                if g["gap"] != 0:
-                    reasons.append(
-                        f"kgsl idx={gi} sgt_null=1 gap={g['gap']}")
-                if "pages" in g and g["pages"] != 0:
-                    reasons.append(
-                        f"kgsl idx={gi} sgt_null=1 pages={g['pages']}")
-            else:
-                if g["gap"] != 0:
-                    reasons.append(f"kgsl idx={gi} gap={g['gap']}")
-                if g["bytes_sum"] != g["size"]:
-                    reasons.append(
-                        f"kgsl idx={gi} bytes_sum={g['bytes_sum']} "
-                        f"!= size={g['size']}")
-                if g["walked"] != g["nents"]:
-                    reasons.append(
-                        f"kgsl idx={gi} walked={g['walked']} "
-                        f"!= nents={g['nents']}")
-                if "orig_nents" in g and g["orig_nents"] != g["nents"]:
-                    reasons.append(
-                        f"kgsl idx={gi} orig_nents={g['orig_nents']} "
-                        f"!= nents={g['nents']}")
-            if g["secure"]:
-                secure_globals_calc += 1
-                secure_pages_calc += g["size"] >> 12
-            if sgt_null == 0 and "pages" in g and \
-                    g["pages"] != (g["size"] >> 12):
-                reasons.append(
-                    f"kgsl idx={gi} pages={g['pages']} "
-                    f"!= size/4096={g['size'] >> 12}")
-        if secure_globals_calc < 1:
-            reasons.append("kgsl secure_globals=0 (fail-closed)")
-        if secure_pages_calc < 1:
-            reasons.append("kgsl secure pages=0 (fail-closed)")
-        ks = rep["kgsl_secure_summary"]
-        if not ks:
-            reasons.append("missing kgsl_secure_summary")
-        else:
-            need = ("globals", "secure_globals", "total_pages",
-                    "total_bytes", "bucket_count", "in_excl_84a",
-                    "in_excl_880", "in_excl_8c", "in_excl_bc",
-                    "in_baseline_safe", "bad", "truncated")
-            parsed = {}
-            for k in need:
-                try:
-                    parsed[k] = int(ks[k])
-                except (KeyError, ValueError):
-                    reasons.append(f"kgsl summary bad/missing {k}")
-            if len(parsed) == len(need):
-                if parsed["bad"] != 0:
-                    reasons.append(f"kgsl summary bad={parsed['bad']}")
-                if parsed["truncated"] != 0:
-                    reasons.append(
-                        f"kgsl summary truncated={parsed['truncated']}")
-                if parsed["globals"] != len(kgsl_globals):
-                    reasons.append(
-                        f"kgsl summary globals={parsed['globals']} "
-                        f"!= kgsl_global lines={len(kgsl_globals)}")
-                if parsed["secure_globals"] != secure_globals_calc:
-                    reasons.append(
-                        f"kgsl summary secure_globals="
-                        f"{parsed['secure_globals']} "
-                        f"!= {secure_globals_calc}")
-                if parsed["total_pages"] != secure_pages_calc:
-                    reasons.append(
-                        f"kgsl summary total_pages={parsed['total_pages']} "
-                        f"!= secure global pages={secure_pages_calc}")
-                if parsed["total_bytes"] != parsed["total_pages"] * 4096:
-                    reasons.append("kgsl summary total_bytes != pages*4096")
-                excl_sum = (parsed["in_excl_84a"] + parsed["in_excl_880"] +
-                            parsed["in_excl_8c"] + parsed["in_excl_bc"] +
-                            parsed["in_baseline_safe"])
-                if any(parsed[k] < 0 for k in
-                       ("in_excl_84a", "in_excl_880", "in_excl_8c",
-                        "in_excl_bc", "in_baseline_safe")):
-                    reasons.append("kgsl summary negative exclusion count")
-                if excl_sum != parsed["total_pages"]:
-                    reasons.append(
-                        f"kgsl excl+baseline={excl_sum} "
-                        f"!= total_pages={parsed['total_pages']}")
-                kb = rep["kgsl_secure_buckets"]
-                if parsed["bucket_count"] != len(kb):
-                    reasons.append(
-                        f"kgsl summary bucket_count="
-                        f"{parsed['bucket_count']} != buckets={len(kb)}")
-                sum_bpages = 0
-                sum_bbytes = 0
-                for b, rec in kb.items():
-                    if not (0 <= b < 256):
-                        reasons.append(f"kgsl bucket out of range: {b}")
-                        continue
-                    if rec["start"] != (b << BUCKET_SHIFT):
-                        reasons.append(
-                            f"kgsl bucket={b} start=0x{rec['start']:x}")
-                    if rec["size"] != BUCKET_SIZE:
-                        reasons.append(
-                            f"kgsl bucket={b} size=0x{rec['size']:x}")
-                    if rec["pages"] <= 0:
-                        reasons.append(
-                            f"kgsl bucket={b} pages={rec['pages']}")
-                    if rec["bytes"] != rec["pages"] * 4096:
-                        reasons.append(
-                            f"kgsl bucket={b} bytes!=pages*4096")
-                    exp_mask = 0
-                    blo = b << BUCKET_SHIFT
-                    bhi = blo + BUCKET_SIZE
-                    for _nm, elo, ehi, bit in EXCLUDES:
-                        if blo < ehi and bhi > elo:
-                            exp_mask |= bit
-                    if rec["excl_mask"] != exp_mask:
-                        reasons.append(
-                            f"kgsl bucket={b} excl_mask={rec['excl_mask']} "
-                            f"expected={exp_mask}")
-                    sum_bpages += rec["pages"]
-                    sum_bbytes += rec["bytes"]
-                if sum_bpages != parsed["total_pages"]:
-                    reasons.append(
-                        f"kgsl bucket pages sum={sum_bpages} "
-                        f"!= total_pages={parsed['total_pages']}")
-                if sum_bbytes != parsed["total_bytes"]:
-                    reasons.append(
-                        f"kgsl bucket bytes sum={sum_bbytes} "
-                        f"!= total_bytes={parsed['total_bytes']}")
-                runs = rep["kgsl_secure_runs"]
-                if not runs:
-                    reasons.append("missing kgsl_secure_runs")
-                else:
-                    try:
-                        rc = int(runs["count"])
-                        if rc < 1 or rc > parsed["total_pages"]:
-                            reasons.append(
-                                f"kgsl runs count={rc} invalid for "
-                                f"pages={parsed['total_pages']}")
-                        if "pages" in runs and int(runs["pages"]) != \
-                                parsed["total_pages"]:
-                            reasons.append("kgsl runs pages mismatch")
-                        if "bytes" in runs and int(runs["bytes"]) != \
-                                parsed["total_bytes"]:
-                            reasons.append("kgsl runs bytes mismatch")
-                        if "max_run_pages" in runs and "max_run_bytes" in \
-                                runs:
-                            if int(runs["max_run_bytes"]) != \
-                                    int(runs["max_run_pages"]) * 4096:
-                                reasons.append("kgsl max run bytes mismatch")
-                    except (KeyError, ValueError):
-                        reasons.append("kgsl_secure_runs unparsable")
-
-    # v1.3.2 bounded exact per-run interval list.  Every secure KGSL page
-    # must be represented exactly once as a 4 KiB-aligned [start,end) run,
-    # and sum(run.pages) must equal the summary total_pages.
+        reasons.extend(_kgsl_v13_reasons(rep, rep["symbols"], is_v131))
     if is_v132:
-        run_list = rep["kgsl_secure_run_list"]
-        if not run_list:
-            reasons.append("missing kgsl_secure_run lines (v1.3.2)")
-        else:
-            prev_end = -1
-            seen_run_idx = set()
-            sum_run_pages = 0
-            sum_run_bytes = 0
-            max_run_pages = 0
-            run_bucket_pages = {}
-            run_excl_pages = {1: 0, 2: 0, 4: 0, 8: 0, 0: 0}
-            for pos, r in enumerate(run_list):
-                ri = r["idx"]
-                if ri in seen_run_idx:
-                    reasons.append(f"duplicate kgsl_secure_run idx={ri}")
-                if ri != pos:
-                    reasons.append(
-                        f"kgsl_secure_run idx={ri} out of order "
-                        f"(position={pos})")
-                seen_run_idx.add(ri)
-                start, end = r["start"], r["end"]
-                pages, rbytes, mask = r["pages"], r["bytes"], r["excl_mask"]
-                if start % 4096 or end % 4096:
-                    reasons.append(
-                        f"kgsl_secure_run idx={ri} not 4KiB aligned "
-                        f"start=0x{start:x} end=0x{end:x}")
-                if pages <= 0:
-                    reasons.append(
-                        f"kgsl_secure_run idx={ri} pages={pages} invalid")
-                if end <= start or rbytes != end - start:
-                    reasons.append(
-                        f"kgsl_secure_run idx={ri} end-start="
-                        f"{end - start} != bytes={rbytes}")
-                if rbytes != pages * 4096:
-                    reasons.append(
-                        f"kgsl_secure_run idx={ri} bytes={rbytes} "
-                        f"!= pages*4096={pages * 4096}")
-                if start < prev_end:
-                    reasons.append(
-                        f"kgsl_secure_run idx={ri} overlapping or "
-                        f"unsorted start=0x{start:x} prev_end=0x{prev_end:x}")
-                prev_end = end
-                exp_mask = 0
-                for _nm, elo, ehi, bit in EXCLUDES:
-                    if start < ehi and end > elo:
-                        exp_mask |= bit
-                if mask != exp_mask:
-                    reasons.append(
-                        f"kgsl_secure_run idx={ri} excl_mask={mask} "
-                        f"expected={exp_mask}")
-                sum_run_pages += pages
-                sum_run_bytes += rbytes
-                if pages > max_run_pages:
-                    max_run_pages = pages
-                if start % 4096 == 0 and end > start:
-                    for pa in range(start, end, 4096):
-                        b = pa >> BUCKET_SHIFT
-                        run_bucket_pages[b] = \
-                            run_bucket_pages.get(b, 0) + 1
-                        pm = 0
-                        for _nm, elo, ehi, bit in EXCLUDES:
-                            if pa < ehi and pa + 4096 > elo:
-                                pm |= bit
-                        run_excl_pages[pm] = run_excl_pages.get(pm, 0) + 1
-            ks = rep["kgsl_secure_summary"]
-            if not ks:
-                reasons.append(
-                    "missing kgsl_secure_summary for v1.3.2 runs")
-            else:
-                try:
-                    tp = int(ks["total_pages"])
-                    tb = int(ks["total_bytes"])
-                    if sum_run_pages != tp:
-                        reasons.append(
-                            f"kgsl run pages sum={sum_run_pages} "
-                            f"!= total_pages={tp}")
-                    if sum_run_bytes != tb:
-                        reasons.append(
-                            f"kgsl run bytes sum={sum_run_bytes} "
-                            f"!= total_bytes={tb}")
-                    exp_excl = {
-                        "in_excl_84a": run_excl_pages.get(1, 0),
-                        "in_excl_880": run_excl_pages.get(2, 0),
-                        "in_excl_8c": run_excl_pages.get(4, 0),
-                        "in_excl_bc": run_excl_pages.get(8, 0),
-                        "in_baseline_safe": run_excl_pages.get(0, 0),
-                    }
-                    for k, v in exp_excl.items():
-                        if int(ks.get(k, "-1")) != v:
-                            reasons.append(
-                                f"kgsl summary {k}={ks.get(k)} "
-                                f"!= runs={v}")
-                except (KeyError, ValueError):
-                    reasons.append(
-                        "kgsl summary unparsable for v1.3.2 runs")
-            runs_sum = rep["kgsl_secure_runs"]
-            if runs_sum:
-                try:
-                    if int(runs_sum["count"]) != len(run_list):
-                        reasons.append(
-                            f"kgsl runs count={runs_sum['count']} "
-                            f"!= kgsl_secure_run lines={len(run_list)}")
-                    if "max_run_pages" in runs_sum and \
-                            int(runs_sum["max_run_pages"]) != max_run_pages:
-                        reasons.append(
-                            f"kgsl runs max_run_pages="
-                            f"{runs_sum['max_run_pages']} "
-                            f"!= run list max={max_run_pages}")
-                except (KeyError, ValueError):
-                    reasons.append(
-                        "kgsl_secure_runs summary unparsable for v1.3.2")
-            kb = rep["kgsl_secure_buckets"]
-            if kb:
-                if len(kb) != len(run_bucket_pages):
-                    reasons.append(
-                        f"kgsl bucket count={len(kb)} != "
-                        f"run list buckets={len(run_bucket_pages)}")
-                for b, rec in kb.items():
-                    if rec["pages"] != run_bucket_pages.get(b, 0):
-                        reasons.append(
-                            f"kgsl bucket={b} pages={rec['pages']} "
-                            f"!= run list pages={run_bucket_pages.get(b, 0)}")
+        reasons.extend(_kgsl_v132_reasons(rep))
     return (not reasons), reasons
 
 

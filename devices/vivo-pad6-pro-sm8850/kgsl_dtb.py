@@ -16,6 +16,27 @@ import sys
 import time
 from pathlib import Path
 
+
+def _record_diag(sink, stage, op, exc, detail=None):
+    raw = detail if detail is not None else (
+        str(exc) if exc is not None else "")
+    raw = re.sub(r"[\x00-\x1f\x7f]+", " ", raw)
+    raw = re.sub(
+        r"(?i)\b(pass(?:word|wd)?|token|secret|api[_-]?key|authorization|"
+        r"cookie|serial(?:no)?|imei|meid|pin)\s*[=:]\s*\S+",
+        lambda m: m.group(1) + "=<redacted>", raw)
+    item = {
+        "stage": stage,
+        "op": op,
+        "exc_type": type(exc).__name__ if exc is not None else "None",
+        "detail": re.sub(r"\s+", " ", raw).strip()[:160],
+    }
+    if isinstance(sink, dict):
+        sink.setdefault("diagnostics", []).append(item)
+    elif isinstance(sink, list):
+        sink.append(item)
+    return item
+
 import sys as _sys
 _HERE = Path(__file__).resolve().parent
 _REPO_ROOT = _HERE.parents[1]
@@ -513,6 +534,7 @@ def collect_local_ledger(system, ko_path, raw_out_path, json_out_path,
     except Exception as exc:
         failure = str(exc) or type(exc).__name__
         result["error"] = failure
+        _record_diag(result, 'kgsl', 'collect_ledger', exc)
     finally:
         if loaded:
             try:
@@ -521,6 +543,7 @@ def collect_local_ledger(system, ko_path, raw_out_path, json_out_path,
             except Exception as exc:
                 result["rmmod_rc"] = "error"
                 result["rmmod_error"] = type(exc).__name__
+                _record_diag(result, 'kgsl', 'rmmod_ledger', exc)
         else:
             result["rmmod_rc"] = 0
 
@@ -576,6 +599,7 @@ def collect_local_ledger(system, ko_path, raw_out_path, json_out_path,
     except Exception as exc:
         result["post_check_error"] = type(exc).__name__
         result["cleanup_ok"] = False
+        _record_diag(result, 'kgsl', 'post_check', exc)
 
     parsed = ledger_parser.parse_report(raw_text)
     bucket = ledger_parser.build_bucket_report(parsed)
@@ -735,6 +759,7 @@ def generate_dtb(generator_path, baseline_path, ledger_json, raw_txt,
         proc = subprocess.run(
             cmd, capture_output=True, timeout=timeout, cwd=str(out_dir))
     except Exception as exc:
+        _record_diag(None, 'kgsl', 'dtb_generator', exc)
         raise KgslError("dtb_generator_failed:" + type(exc).__name__)
     stdout = (proc.stdout or b"").decode("utf-8", "replace")
     stderr = (proc.stderr or b"").decode("utf-8", "replace")

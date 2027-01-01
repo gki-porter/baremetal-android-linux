@@ -29,3 +29,57 @@ jobs:
       - name: Compile and run unit tests (including release hygiene gate)
         run: |
           python -m unittest discover -s tests -p "test_*.py"
+
+  c-cross-compile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install AArch64 cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - name: Cross-compile touch and display bridge sources
+        run: |
+          set -euo pipefail
+          CC=aarch64-linux-gnu-gcc
+          CFLAGS="-O2 -Wall -Wextra -Werror=misleading-indentation -ffreestanding -fno-builtin -fno-stack-protector"
+          mkdir -p /tmp/bml-c-cross
+          for src in bridges/touch/vts_thp_uinput.c bridges/touch/nvt_diff_uinput.c; do
+            "$CC" $CFLAGS -nostdlib -static -c "$src" \
+              -o "/tmp/bml-c-cross/$(basename "${src%.c}").o"
+          done
+          "$CC" $CFLAGS -nostdlib -shared -fPIC -c \
+            bridges/display/libdrm_duallm_kde.c \
+            -o /tmp/bml-c-cross/libdrm_duallm_kde.o
+          for src in bridges/touch/vts_thp_uinput.c bridges/touch/nvt_diff_uinput.c; do
+            "$CC" $CFLAGS -nostdlib -static "$src" \
+              -o "/tmp/bml-c-cross/$(basename "${src%.c}")"
+          done
+          "$CC" $CFLAGS -nostdlib -shared -fPIC \
+            bridges/display/libdrm_duallm_kde.c \
+            -o /tmp/bml-c-cross/libdrm_duallm_kde.so
+
+  shell-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install ShellCheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: Syntax-check and lint every shell script
+        run: |
+          set -euo pipefail
+          mapfile -t scripts < <(git ls-files '*.sh')
+          test "${#scripts[@]}" -gt 0
+          for script in "${scripts[@]}"; do
+            bash -n "$script"
+            sh -n "$script"
+          done
+          shellcheck -S error "${scripts[@]}"

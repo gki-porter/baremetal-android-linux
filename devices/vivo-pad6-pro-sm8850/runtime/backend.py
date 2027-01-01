@@ -58,6 +58,48 @@ CTL_PATH = PARAM_BASE + "control"
 DIAG_EXTRA_PATH = PARAM_BASE + "diag_extra_pa"
 PEEK_PATH = PARAM_BASE + "peek_pa"
 DEV_NODE = "/dev/" + STAGEC_NAME
+
+
+def _sanitize_diag(value, limit=160):
+    text = "" if value is None else str(value)
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    text = re.sub(
+        r"(?i)\b(pass(?:word|wd)?|token|secret|api[_-]?key|authorization|"
+        r"cookie|serial(?:no)?|imei|meid|pin)\s*[=:]\s*\S+",
+        lambda m: m.group(1) + "=<redacted>", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
+
+
+def _record_diag(sink, stage, op, exc, detail=None):
+    raw = detail if detail is not None else (
+        str(exc) if exc is not None else "")
+    item = {
+        "stage": str(stage),
+        "op": str(op),
+        "exc_type": type(exc).__name__ if exc is not None else "None",
+        "detail": _sanitize_diag(raw),
+    }
+    placed = False
+    if isinstance(sink, dict):
+        sink.setdefault("diagnostics", []).append(item)
+        placed = True
+    elif isinstance(sink, list):
+        sink.append(item)
+        placed = True
+    elif sink is not None and hasattr(sink, "__dict__"):
+        entries = sink.__dict__.setdefault("diagnostics", [])
+        if isinstance(entries, list):
+            entries.append(item)
+            placed = True
+    if not placed:
+        try:
+            print(json.dumps(item, sort_keys=True, ensure_ascii=False),
+                  file=sys.stderr)
+        except (OSError, ValueError, TypeError):
+            pass
+    return item
+
 DIAG_RE = re.compile(
     r"BUG:|Oops|Kernel panic|RCU stall|WARNING:|KFENCE|KASAN|"
     r"page allocation failure")
@@ -449,10 +491,11 @@ class LocalStageCBackend(TransitionBackend):
                 for cpu in range(1, 8):
                     try:
                         self._write(CPU_ONLINE_TMPL % cpu, b"1")
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _record_diag(report, 'backend', 'cleanup_unpark_cpu', exc)
             except Exception as exc:
                 report["cleanup_unpark_error"] = type(exc).__name__
+                _record_diag(report, 'backend', 'cleanup_unpark', exc)
             self.parked = False
         try:
             st = self._status()
@@ -465,6 +508,7 @@ class LocalStageCBackend(TransitionBackend):
             report["cleanup_state_after"] = self._status().get("state")
         except Exception as exc:
             report["cleanup_error"] = type(exc).__name__
+            _record_diag(report, 'backend', 'cleanup_state', exc)
         try:
             if self.system.exists(MODULE_DIR):
                 rc, _out, _err = self.system.run(
@@ -477,27 +521,30 @@ class LocalStageCBackend(TransitionBackend):
                 self.loaded = False
         except Exception as exc:
             report["cleanup_rmmod_error"] = type(exc).__name__
+            _record_diag(report, 'backend', 'cleanup_rmmod', exc)
         try:
             report["module_present_after"] = (
                 "PRESENT" if self.system.exists(MODULE_DIR) else "ABSENT")
         except Exception as exc:
             report["module_present_error"] = type(exc).__name__
             report["module_present_after"] = "UNKNOWN"
+            _record_diag(report, 'backend', 'cleanup_module_present', exc)
         try:
             report["post_boot_sha16"] = preflight.current_boot_sha16(self.system)
-        except Exception:
-            pass
+        except Exception as exc:
+            _record_diag(report, 'backend', 'cleanup_post_boot', exc)
         return report
 
-    def _prepare_cycle(self, inputs, report, allow_jump=False):
+    def _prepare_paths_and_pins(self, inputs, report):
         stagec_dir = Path(inputs.get("stagec_dir") or
                           (Path(inputs.get("run_dir")) / "stagec-work"))
         stagec_dir.mkdir(parents=True, exist_ok=True)
         tools_work = self._copy_stage_tools(stagec_dir / "tools")
-
         module_path = Path(inputs.get("module_path") or self.module_path)
-        payload_path = Path(inputs.get("base_payload_path") or self.base_payload_path)
-        control_path = Path(inputs.get("control_page_path") or self.control_page_path)
+        payload_path = Path(
+            inputs.get("base_payload_path") or self.base_payload_path)
+        control_path = Path(
+            inputs.get("control_page_path") or self.control_page_path)
         dtb_path = Path(inputs.get("dtb_path") or self.dtb_path)
         initrd_path = Path(inputs.get("initrd_path") or self.initrd_path)
         pins = self._resolve_asset_hashes(
@@ -525,7 +572,15 @@ class LocalStageCBackend(TransitionBackend):
         expected_boot = inputs.get("stock_boot_sha16")
         _require(isinstance(expected_boot, str) and len(expected_boot) == 16,
                  "stagec_expected_boot")
+        return {
+            "stagec_dir": stagec_dir, "tools_work": tools_work,
+            "module_path": module_path, "payload_path": payload_path,
+            "control_path": control_path, "dtb_path": dtb_path,
+            "initrd_path": initrd_path, "pins": pins,
+            "expected_boot": expected_boot,
+        }
 
+    def _prepare_before_probe(self, report, expected_boot):
         before_facts = self._step(
             report, "before", lambda: self._verify_facts(expected_boot))
         report["boot_sha16"] = before_facts["boot_sha16"]
@@ -535,6 +590,7 @@ class LocalStageCBackend(TransitionBackend):
         report["dmesg_preexisting_hit_count"] = len(pre_hits)
         self._step(report, "dmesg-before", lambda: len(pre_hits))
 
+    def _prepare_load_and_scan(self, report, module_path):
         def load_module():
             rc, out, err = self.system.run(
                 ["insmod", str(module_path)], timeout=30)
@@ -544,14 +600,19 @@ class LocalStageCBackend(TransitionBackend):
         self.loaded = True
         self._step(report, "acquire", lambda: self._write(self.ctl_path, b"1"))
         st = self._step(report, "held", self._status)
-        _require(str(st.get("state", "")).startswith("HELD"), "stagec_acquire_failed")
+        _require(str(st.get("state", "")).startswith("HELD"),
+                 "stagec_acquire_failed")
         self._step(report, "scan", lambda: self._write(self.ctl_path, b"2"))
         st = self._step(report, "scanned", self._status)
         _require(st.get("scan_rc") == "0" and st.get("once") == "13226",
                  "stagec_scan_failed")
+        return st
+
+    def _prepare_spans_and_registers(self, report, st):
         spans = {key: st.get("span%d" % index)
                  for index, key in enumerate(("kernel", "initrd", "dtb", "aux"))}
-        _require(all(isinstance(v, str) and re.fullmatch(r"0x[0-9a-fA-F]+", v)
+        _require(all(isinstance(v, str)
+                     and re.fullmatch(r"0x[0-9a-fA-F]+", v)
                      for v in spans.values()), "stagec_spans_missing")
         report["spans"] = spans
         try:
@@ -573,12 +634,16 @@ class LocalStageCBackend(TransitionBackend):
         _require((regs["mair"] & 0xFF) == 0xFF, "stagec_mair")
         _require((regs["tcr"] & 0xFFFF) == 0x3519, "stagec_tcr")
         _require(((regs["tcr"] >> 32) & 7) == 4, "stagec_tcr_ips")
-        _require(not (regs["tcr"] & ((1 << 7) | (1 << 23))), "stagec_tcr_epd")
+        _require(not (regs["tcr"] & ((1 << 7) | (1 << 23))),
+                 "stagec_tcr_epd")
         _require(not (regs["tcr"] & (1 << 59)), "stagec_tcr_ds")
         _require((regs["sctlr"] & 0x1005) == 0x1005, "stagec_sctlr")
         root_expected = int(spans["aux"], 16) + ROOT_OFFSET
         report["root_expected"] = "0x%x" % root_expected
+        return spans, regs, root_expected
 
+    def _prepare_generate_content(self, report, tools_work, spans, regs,
+                                  root_expected):
         def generate_content():
             rc, out, err = self._run_py_tool(
                 tools_work / "build_aux_content.py",
@@ -600,26 +665,34 @@ class LocalStageCBackend(TransitionBackend):
             return content_report
         self._step(report, "generate-content", generate_content)
 
-        report["control_used"] = str(control_path)
+    def _prepare_splice(self, report, paths, spans, pins):
+        tools_work = paths["tools_work"]
+        stagec_dir = paths["stagec_dir"]
+        report["control_used"] = str(paths["control_path"])
         report["control_sha256"] = pins["control_sha256"]
         image_path = stagec_dir / "payload.bin"
 
         def splice():
             rc, out, err = self._run_py_tool(
                 tools_work / "make_payload_with_content.py",
-                ["--payload", str(payload_path),
+                ["--payload", str(paths["payload_path"]),
                  "--content", str(tools_work / "content" / "aux-content.bin"),
-                 "--aux", spans["aux"], "--control", str(control_path),
-                 "--dtb", str(dtb_path), "--initrd", str(initrd_path),
+                 "--aux", spans["aux"],
+                 "--control", str(paths["control_path"]),
+                 "--dtb", str(paths["dtb_path"]),
+                 "--initrd", str(paths["initrd_path"]),
                  "--out", str(image_path)],
                 tools_work, timeout=600)
             _require(rc == 0, "stagec_splice_failed")
             srep = json.loads(
-                (Path(str(image_path) + ".json")).read_text(encoding="utf-8"))
-            _require(srep.get("all_pass") is True, "stagec_splice_checks_failed")
+                (Path(str(image_path) + ".json")).read_text(
+                    encoding="utf-8"))
+            _require(srep.get("all_pass") is True,
+                     "stagec_splice_checks_failed")
             for key in ("entry_page_patched", "control_page_patched",
                         "dtb_patched", "initrd_patched"):
-                _require(srep.get(key) is True, "stagec_splice_missing:" + key)
+                _require(srep.get(key) is True,
+                         "stagec_splice_missing:" + key)
             report["image_sha256"] = srep["payload_out_sha256"]
             report["entry_page_patched"] = srep["entry_page_patched"]
             report["control_page_patched"] = srep["control_page_patched"]
@@ -630,20 +703,24 @@ class LocalStageCBackend(TransitionBackend):
             report["control_page_sha256"] = srep.get("control_page_sha256")
             return srep
         self._step(report, "splice", splice)
+        return image_path
 
+    def _prepare_host_emulations(self, report, tools_work, image_path, spans,
+                                 regs, pins):
         def host_entry_emulation():
-            out_path = stagec_dir / "entry-emulation-host.json"
+            out_path = Path(str(image_path)).parent / "entry-emulation-host.json"
             rc, out, err = self._run_py_tool(
                 tools_work / "emulate_entry_validation.py",
                 ["--payload", str(image_path), "--aux", spans["aux"],
                  "--mair", hex(regs["mair"]), "--tcr", hex(regs["tcr"]),
                  "--sctlr", hex(regs["sctlr"]),
-                "--control-sha", pins["control_sha256"],
+                 "--control-sha", pins["control_sha256"],
                  "--out", str(out_path)],
                 tools_work, timeout=300)
             _require(rc == 0, "stagec_host_entry_emulation_failed")
             doc = json.loads(out_path.read_text(encoding="utf-8"))
-            _require(doc.get("verdict") == "PASS", "stagec_host_entry_verdict")
+            _require(doc.get("verdict") == "PASS",
+                     "stagec_host_entry_verdict")
             report["host_entry_emulation"] = {
                 "verdict": "PASS", "passed": doc.get("passed"),
                 "total": doc.get("total"),
@@ -657,8 +734,8 @@ class LocalStageCBackend(TransitionBackend):
                 tools_work, timeout=300)
             _require(rc == 0, "stagec_host_control_emulation_failed")
             doc = json.loads(
-                (tools_work / "content" / "aux-content-emulation.json").read_text(
-                    encoding="utf-8"))
+                (tools_work / "content"
+                 / "aux-content-emulation.json").read_text(encoding="utf-8"))
             _require(doc.get("all_pass") is True,
                      "stagec_host_control_verdict")
             report["host_control_emulation"] = {
@@ -668,6 +745,7 @@ class LocalStageCBackend(TransitionBackend):
             return doc
         self._step(report, "host-control-emulation", host_control_emulation)
 
+    def _prepare_write_and_tables(self, report, image_path):
         def write_image():
             written = self.system.write_device_from_file(
                 self.dev_node, str(image_path))
@@ -689,7 +767,8 @@ class LocalStageCBackend(TransitionBackend):
             self.ctl_path, b"3"))
         st = self._step(report, "tables", self._status)
         _require(st.get("tables_rc") == "0", "stagec_tables_rc")
-        _require(st.get("root") == report["root_expected"], "stagec_root_mismatch")
+        _require(st.get("root") == report["root_expected"],
+                 "stagec_root_mismatch")
         report["tables"] = {key: st.get(key)
                             for key in ("used", "blocks", "leaves", "root")}
         self._step(report, "verify-tables", lambda: self._write(
@@ -697,11 +776,14 @@ class LocalStageCBackend(TransitionBackend):
         st = self._step(report, "verified", self._status)
         _require(st.get("tables_rc") == "0" and st.get("verified") == "1",
                  "stagec_verify_tables_failed")
-        self._step(report, "publish", lambda: self._write(self.ctl_path, b"8"))
+        self._step(report, "publish", lambda: self._write(
+            self.ctl_path, b"8"))
         st = self._step(report, "published", self._status)
-        _require(int(st.get("published", "0") or 0) > 0, "stagec_publish_failed")
+        _require(int(st.get("published", "0") or 0) > 0,
+                 "stagec_publish_failed")
         report["published"] = st.get("published")
 
+    def _prepare_read_aux84(self, report, stagec_dir):
         aux84_path = stagec_dir / "aux84-device.bin"
         aux82_path = stagec_dir / "aux82-device.bin"
 
@@ -711,10 +793,6 @@ class LocalStageCBackend(TransitionBackend):
                 slice_length=AUX84_PAGES * PAGE,
                 max_bytes=PAYLOAD_BYTES + PAGE)
             _require(total == PAYLOAD_BYTES, "stagec_device_stream_size")
-            # Note: build-tables (op=3) populates the 5 live page-table pages in
-            # table_pool inside the 54 MiB region, so the post-publish full stream
-            # digest intentionally differs from pre-tables image_sha256; aux84
-            # (pages 12630..12713) is verified by device_entry/control_emulation.
             report["post_publish_stream_sha256"] = digest
             _require(len(sliced) == AUX84_PAGES * PAGE,
                      "stagec_aux84_short")
@@ -724,20 +802,24 @@ class LocalStageCBackend(TransitionBackend):
             report["aux84_sha256"] = aux_sha
             return aux_sha
         self._step(report, "read-aux84", read_aux84)
+        return aux84_path, aux82_path
 
+    def _prepare_device_emulations(self, report, tools_work, aux84_path,
+                                   aux82_path, spans, regs, pins):
         def device_entry_emulation():
-            out_path = stagec_dir / "entry-emulation-device.json"
+            out_path = Path(str(tools_work)).parent / "entry-emulation-device.json"
             rc, out, err = self._run_py_tool(
                 tools_work / "emulate_entry_validation.py",
                 ["--rawwith-base", str(aux84_path), "--aux", spans["aux"],
                  "--mair", hex(regs["mair"]), "--tcr", hex(regs["tcr"]),
                  "--sctlr", hex(regs["sctlr"]),
-                "--control-sha", pins["control_sha256"],
+                 "--control-sha", pins["control_sha256"],
                  "--out", str(out_path)],
                 tools_work, timeout=300)
             _require(rc == 0, "stagec_device_entry_emulation_failed")
             doc = json.loads(out_path.read_text(encoding="utf-8"))
-            _require(doc.get("verdict") == "PASS", "stagec_device_entry_verdict")
+            _require(doc.get("verdict") == "PASS",
+                     "stagec_device_entry_verdict")
             return doc
         self._step(report, "device-entry-emulation", device_entry_emulation)
 
@@ -750,41 +832,42 @@ class LocalStageCBackend(TransitionBackend):
                 tools_work, timeout=300)
             _require(rc == 0, "stagec_device_control_emulation_failed")
             doc = json.loads(
-                (tools_work / "content" /
-                 "aux-content-emulation-device.json").read_text(encoding="utf-8"))
+                (tools_work / "content"
+                 / "aux-content-emulation-device.json").read_text(
+                     encoding="utf-8"))
             _require(doc.get("all_pass") is True,
                      "stagec_device_control_verdict")
             return doc
-        self._step(report, "device-control-emulation", device_control_emulation)
+        self._step(report, "device-control-emulation",
+                   device_control_emulation)
 
-        if allow_jump:
-            # Flush the 54 MiB payload.bin + aux artifacts written to /data F2FS
-            # during this cycle and drain UFS inflight I/O before parking CPUs 7..1.
-            def post_splice_ufs_drain():
-                self.system.sync()
-                self.sleep_fn(1.0)
-                self.system.sync()
-                final_val = ""
-                polls = 0
-                zero = False
-                for _ in range(30):
-                    polls += 1
-                    final_val = self._read("/sys/block/sda/inflight").strip()
-                    if final_val.split() == ["0", "0"]:
-                        zero = True
-                        break
-                    self.sleep_fn(0.1)
-                self.system.sync()
-                return {
-                    "inflight_final": final_val,
-                    "inflight_polls": polls,
-                    "inflight_zero": zero,
-                }
-            report["post_splice_ufs_drain"] = self._step(
-                report, "post-splice-ufs-drain", post_splice_ufs_drain)
+    def _prepare_ufs_drain(self, report, allow_jump):
+        if not allow_jump:
+            return
+        def post_splice_ufs_drain():
+            self.system.sync()
+            self.sleep_fn(1.0)
+            self.system.sync()
+            final_val = ""
+            polls = 0
+            zero = False
+            for _ in range(30):
+                polls += 1
+                final_val = self._read("/sys/block/sda/inflight").strip()
+                if final_val.split() == ["0", "0"]:
+                    zero = True
+                    break
+                self.sleep_fn(0.1)
+            self.system.sync()
+            return {
+                "inflight_final": final_val,
+                "inflight_polls": polls,
+                "inflight_zero": zero,
+            }
+        report["post_splice_ufs_drain"] = self._step(
+            report, "post-splice-ufs-drain", post_splice_ufs_drain)
 
-        # Pin self to CPU 0 and park CPUs 7..1 before op=10 (stagec_joint
-        # requires num_online_cpus() == 1 and returns -EPERM otherwise).
+    def _prepare_park_and_checks(self, report, stagec_dir, image_path):
         try:
             os.sched_setaffinity(0, {0})
         except (AttributeError, OSError):
@@ -800,7 +883,6 @@ class LocalStageCBackend(TransitionBackend):
         st = self._step(report, "parked", self._status)
         _require(str(st.get("online")) == "1", "stagec_parked_not_1")
         report["parked_mono"] = float(self.mono_fn())
-
         self._step(report, "install-checks", lambda: self._write(
             self.ctl_path, b"10"))
         st = self._step(report, "checks-status", self._status)
@@ -814,6 +896,28 @@ class LocalStageCBackend(TransitionBackend):
         _require(rc10 == ENTRY_CHECKS_OK_RC, "stagec_entry_checks_failed")
         report["_stagec_dir"] = str(stagec_dir)
         report["_image_path"] = str(image_path)
+
+    def _prepare_cycle(self, inputs, report, allow_jump=False):
+        paths = self._prepare_paths_and_pins(inputs, report)
+        pins = paths["pins"]
+        self._prepare_before_probe(report, paths["expected_boot"])
+        st = self._prepare_load_and_scan(report, paths["module_path"])
+        spans, regs, root_expected = self._prepare_spans_and_registers(
+            report, st)
+        self._prepare_generate_content(
+            report, paths["tools_work"], spans, regs, root_expected)
+        image_path = self._prepare_splice(report, paths, spans, pins)
+        self._prepare_host_emulations(
+            report, paths["tools_work"], image_path, spans, regs, pins)
+        self._prepare_write_and_tables(report, image_path)
+        aux84_path, aux82_path = self._prepare_read_aux84(
+            report, paths["stagec_dir"])
+        self._prepare_device_emulations(
+            report, paths["tools_work"], aux84_path, aux82_path,
+            spans, regs, pins)
+        self._prepare_ufs_drain(report, allow_jump)
+        self._prepare_park_and_checks(
+            report, paths["stagec_dir"], image_path)
         return report
 
     # ---- public backend interface ----
@@ -828,6 +932,7 @@ class LocalStageCBackend(TransitionBackend):
         except Exception as exc:
             report["result"] = "stopped"
             report["error"] = str(exc) or type(exc).__name__
+            _record_diag(report, 'backend', 'prepare', exc)
         finally:
             if self.loaded or self.system.exists(MODULE_DIR):
                 self._clean_recovery(report)
@@ -837,8 +942,9 @@ class LocalStageCBackend(TransitionBackend):
                         "PRESENT" if self.system.exists(MODULE_DIR) else "ABSENT")
                     report["post_boot_sha16"] = (
                         preflight.current_boot_sha16(self.system))
-                except Exception:
+                except Exception as exc:
                     report["module_present_after"] = "UNKNOWN"
+                    _record_diag(report, 'backend', 'prepare_module_present', exc)
             report["native_transition"] = False
             report["native_jump_attempted"] = False
             if success and report.get("entry_checks_pass") is True \
@@ -850,8 +956,8 @@ class LocalStageCBackend(TransitionBackend):
             try:
                 report["post_boot_sha16"] = preflight.current_boot_sha16(
                     self.system)
-            except Exception:
-                pass
+            except Exception as exc:
+                _record_diag(report, 'backend', 'prepare_post_boot', exc)
             report.pop("_stagec_dir", None)
             report.pop("_image_path", None)
         return report
@@ -938,8 +1044,8 @@ class LocalStageCBackend(TransitionBackend):
             try:
                 self._write(base + "/state", b"start")
                 self._write(base + "/recovery", b"enabled")
-            except Exception:
-                pass
+            except Exception as exc:
+                _record_diag(None, 'backend', 'adsp_stop_restore', exc)
             raise BackendError("adsp_offline_required")
         return {
             "ok": True, "path": base, "name": adsp["name"],
@@ -1073,6 +1179,8 @@ class LocalStageCBackend(TransitionBackend):
         try:
             approval_check = self._verify_handoff_approval(transaction)
         except Exception as exc:
+            _record_diag(transaction if isinstance(transaction, dict) else None,
+                         'backend', 'handoff_approval', exc)
             raise BackendError("handoff_approval_rejected:" + str(exc))
         expected_boot = transaction.get("stock_boot_sha16")
         proof = transaction.get("quiesce_proof") or self._quiesce_proof
@@ -1200,7 +1308,8 @@ class LocalStageCBackend(TransitionBackend):
                     last_same_boot = True
                     try:
                         st_ret = self._status()
-                    except Exception:
+                    except Exception as exc:
+                        _record_diag(report, 'backend', 'handoff_status', exc)
                         st_ret = {}
                     attempted = str(st_ret.get("install_attempted", "0"))
                     if attempted != "0":
@@ -1253,6 +1362,7 @@ class LocalStageCBackend(TransitionBackend):
         except Exception as exc:
             report["result"] = "stopped"
             report["error"] = str(exc) or type(exc).__name__
+            _record_diag(report, 'backend', 'handoff', exc)
             if self.loaded and not report.get("native_jump_attempted"):
                 self._clean_recovery(report)
             raise BackendError(report["error"])
@@ -1291,16 +1401,18 @@ class LocalStageCBackend(TransitionBackend):
                 except Exception as exc:
                     result["ok"] = False
                     result["adsp_restore_error"] = type(exc).__name__
+                    _record_diag(result, 'backend', 'adsp_restore', exc)
         try:
             for cpu in range(1, 8):
                 try:
                     self._write(CPU_ONLINE_TMPL % cpu, b"1")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _record_diag(result, 'backend', 'unpark_cpu', exc)
             result["cpu_online"] = self._read(CPU_ONLINE)
         except Exception as exc:
             result["ok"] = False
             result["unpark_error"] = type(exc).__name__
+            _record_diag(result, 'backend', 'unpark', exc)
         if self.loaded or self.system.exists(MODULE_DIR):
             report = {}
             self._clean_recovery(report)

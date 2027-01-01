@@ -93,28 +93,8 @@ STORAGE_HELPER_NAMES = (
     "dm_linear_helper.py",
     "verify_readback.py",
 )
-
-
-def _storage_helper_stub(name: str) -> bytes:
-    return (
-        "#!/usr/bin/env python3\n"
-        "# SPDX-License-Identifier: Apache-2.0\n"
-        '"""Offline M3 storage helper stub ('
-        + name
-        + ').\n\n'
-        "CI/template structure validation only; not for real boot or device writes.\n"
-        '"""\n'
-        "import sys\n"
-        "\n"
-        "\n"
-        "def main():\n"
-        '    sys.stderr.write("' + name + ': offline stub\\n")\n'
-        "    return 127\n"
-        "\n"
-        "\n"
-        'if __name__ == "__main__":\n'
-        "    raise SystemExit(main())\n"
-    ).encode("utf-8")
+DEFAULT_STORAGE_HELPERS_DIR = (
+    REPO_ROOT / "core" / "initrd" / "storage-helpers")
 
 
 class TemplateError(RuntimeError):
@@ -200,19 +180,18 @@ def _ensure_nopc_init_branch(init_data: bytes, label: str,
 
 def _add_storage_helpers(members: MemberSet, args) -> None:
     helpers_dir = getattr(args, "storage_helpers_dir", None)
-    if helpers_dir is not None:
-        directory = Path(helpers_dir)
-        _require(
-            directory.is_dir(),
-            f"storage helpers directory not found: {directory}")
-        for name in STORAGE_HELPER_NAMES:
-            source = directory / name
-            _require(source.is_file(), f"storage helper not found: {source}")
-            members.add_file(name, _read_file(source, name), 0o755)
-        return
-    if getattr(args, "allow_stub", False):
-        for name in STORAGE_HELPER_NAMES:
-            members.add_file(name, _storage_helper_stub(name), 0o755)
+    directory = (Path(helpers_dir) if helpers_dir is not None
+                 else DEFAULT_STORAGE_HELPERS_DIR)
+    _require(
+        directory.is_dir(),
+        f"storage helpers directory not found: {directory}")
+    for name in STORAGE_HELPER_NAMES:
+        source = directory / name
+        _require(source.is_file() and not source.is_symlink(),
+                 f"storage helper not found: {source}")
+        data = _read_file(source, name)
+        _require(len(data) > 0, f"storage helper is empty: {source}")
+        members.add_file(name, data, 0o755)
 
 
 def _read_file(path: Path, label: str) -> bytes:
@@ -562,8 +541,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--storage-helpers-dir", default=None,
                         help="directory containing real m3-mount-existing.py, "
                              "dm_linear_helper.py and verify_readback.py "
-                             "helpers; --allow-stub installs minimal valid "
-                             "offline stubs when this option is omitted")
+                             "helpers (default: core/initrd/storage-helpers)")
     parser.add_argument("--allow-stub", action="store_true",
                         help="offline CI/template validation only: generate a "
                              "valid POSIX sh placeholder instead of requiring "

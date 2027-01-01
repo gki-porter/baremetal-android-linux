@@ -6,7 +6,49 @@ import json
 import os
 import stat
 import re
+import sys
 from pathlib import Path
+
+
+def _sanitize_diag(value, limit=160):
+    text = "" if value is None else str(value)
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    text = re.sub(
+        r"(?i)\b(pass(?:word|wd)?|token|secret|api[_-]?key|authorization|"
+        r"cookie|serial(?:no)?|imei|meid|pin)\s*[=:]\s*\S+",
+        lambda m: m.group(1) + "=<redacted>", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
+
+
+def _record_diag(sink, stage, op, exc, detail=None):
+    raw = detail if detail is not None else (
+        str(exc) if exc is not None else "")
+    item = {
+        "stage": str(stage),
+        "op": str(op),
+        "exc_type": type(exc).__name__ if exc is not None else "None",
+        "detail": _sanitize_diag(raw),
+    }
+    placed = False
+    if isinstance(sink, dict):
+        sink.setdefault("diagnostics", []).append(item)
+        placed = True
+    elif isinstance(sink, list):
+        sink.append(item)
+        placed = True
+    elif sink is not None and hasattr(sink, "__dict__"):
+        entries = sink.__dict__.setdefault("diagnostics", [])
+        if isinstance(entries, list):
+            entries.append(item)
+            placed = True
+    if not placed:
+        try:
+            print(json.dumps(item, sort_keys=True, ensure_ascii=False),
+                  file=sys.stderr)
+        except (OSError, ValueError, TypeError):
+            pass
+    return item
 
 
 M3_CARRIER = "/data/gsi/baremetal-linux/kde-rootfs.img"
@@ -350,8 +392,8 @@ def verify_m3_carrier(system, manifest_path, expected_path, bounded_view_path,
     finally:
         try:
             reader.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            _record_diag(report, 'storage', 'm3_reader_close', exc)
     report["partition_geometry_sha256"] = geometry_sha
     report["manifest_sha256"] = _sha256_bytes(
         (json.dumps(manifest, sort_keys=True) + "\n").encode())
@@ -593,12 +635,13 @@ def provision_carrier(package_path, carrier_path, descriptor_path, system,
         if temp.stat().st_size != NOPC_CARRIER_BYTES:
             raise StorageError("carrier_size")
         os.replace(str(temp), str(carrier_path))
-    except Exception:
+    except Exception as exc:
+        _record_diag(None, 'storage', 'provision_cleanup', exc)
         try:
             if temp.exists():
                 temp.unlink()
-        except OSError:
-            pass
+        except OSError as unlink_exc:
+            _record_diag(None, 'storage', 'provision_unlink', unlink_exc)
         raise
     try:
         dir_fd = os.open(str(carrier_path.parent), os.O_RDONLY)
@@ -643,8 +686,8 @@ def provision_carrier(package_path, carrier_path, descriptor_path, system,
         finally:
             try:
                 reader.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                _record_diag(None, 'storage', 'nopc_physical_reader_close', exc)
 
     physical_full, physical_prefix, physical_payload, physical_suffix = _read_physical_hashes()
     raw_written = False
@@ -760,8 +803,8 @@ def verify_nopc_carrier(descriptor, carrier_path, system, m3_extents,
     finally:
         try:
             reader.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            _record_diag(None, 'storage', 'nopc_reader_close', exc)
     try:
         is_blk = stat.S_ISBLK(os.stat(str(userdata_block)).st_mode)
     except OSError:

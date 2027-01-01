@@ -18,6 +18,9 @@ if str(_HERE) not in sys.path:
 import kgsl
 import storage
 
+DEFAULT_STORAGE_HELPERS_DIR = (
+    _HERE.parents[2] / "core" / "initrd" / "storage-helpers")
+
 
 MAX_COMPRESSED_INITRD = 8_728_348
 MAX_UNCOMPRESSED_INITRD = 33_554_432
@@ -950,11 +953,15 @@ def _ensure_parent_dirs(rows):
     rows[:0] = additions
 
 
-def _maybe_add_m3_members(rows, prepared_dir, prepared_initrd, fixed_tar):
+def _maybe_add_m3_members(rows, prepared_dir, prepared_initrd, fixed_tar,
+                          storage_helpers_dir=None):
     names = {row[0] for row in rows}
     needed_helpers = (
         "m3-mount-existing.py", "dm_linear_helper.py", "verify_readback.py",
     )
+    helpers_dir = (Path(storage_helpers_dir)
+                   if storage_helpers_dir is not None
+                   else DEFAULT_STORAGE_HELPERS_DIR)
     prepared_rows = {}
     if prepared_initrd is not None and Path(prepared_initrd).is_file():
         prepared_rows = {name: data for name, data, _fields
@@ -976,9 +983,21 @@ def _maybe_add_m3_members(rows, prepared_dir, prepared_initrd, fixed_tar):
             _add_member(rows, helper, prepared_rows[helper], 0o755)
             continue
         if fixed_tar is not None and Path(fixed_tar).is_file():
-            data = storage._tar_member_bytes(fixed_tar, "fixed/" + helper)
-            _add_member(rows, helper, data, 0o755)
-            continue
+            try:
+                data = storage._tar_member_bytes(
+                    fixed_tar, "fixed/" + helper)
+            except storage.StorageError:
+                data = None
+            if data:
+                _add_member(rows, helper, data, 0o755)
+                continue
+        default_helper = helpers_dir / helper
+        if (default_helper.is_file()
+                and not default_helper.is_symlink()):
+            data = default_helper.read_bytes()
+            if data:
+                _add_member(rows, helper, data, 0o755)
+                continue
         raise InitrdError("prepared_storage_helper_missing:" + helper)
 
 
@@ -1124,7 +1143,8 @@ def verify_nopc_readback(rows, descriptor, launch_seed=None,
 def build_daily_initrd(template_initrd, descriptor, launch_seed, output_path,
                        local_bootstrap_sh=None, manual_return=True,
                        prepared_dir=None, prepared_initrd=None,
-                       fixed_tar=None, init_override=None, diag_obs=False):
+                       fixed_tar=None, init_override=None, diag_obs=False,
+                       storage_helpers_dir=None):
     _require(type(diag_obs) is bool, "diag_obs_bool")
     validate_native_descriptor(descriptor)
     validate_launch_seed(launch_seed, descriptor)
@@ -1149,7 +1169,9 @@ def build_daily_initrd(template_initrd, descriptor, launch_seed, output_path,
     rows = [(name, init_out if name == "init" else data, fields)
             for name, data, fields in rows]
     if prepared_dir is not None:
-        _maybe_add_m3_members(rows, prepared_dir, prepared_initrd, fixed_tar)
+        _maybe_add_m3_members(
+            rows, prepared_dir, prepared_initrd, fixed_tar,
+            storage_helpers_dir=storage_helpers_dir)
     add_nopc_members(rows, descriptor, launch_seed, local_bootstrap_sh,
                      diag_obs=diag_obs)
     raw = pack_newc_rows(rows)

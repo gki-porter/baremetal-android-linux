@@ -50,6 +50,47 @@ def _require_boot_six_cpus_allowed(env):
         raise RunAbort("diag_obs_bool")
 
 
+def _sanitize_diag(value, limit=160):
+    text = "" if value is None else str(value)
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    text = re.sub(
+        r"(?i)\b(pass(?:word|wd)?|token|secret|api[_-]?key|authorization|"
+        r"cookie|serial(?:no)?|imei|meid|pin)\s*[=:]\s*\S+",
+        lambda m: m.group(1) + "=<redacted>", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
+
+
+def _record_diag(sink, stage, op, exc, detail=None):
+    raw = detail if detail is not None else (
+        str(exc) if exc is not None else "")
+    item = {
+        "stage": str(stage),
+        "op": str(op),
+        "exc_type": type(exc).__name__ if exc is not None else "None",
+        "detail": _sanitize_diag(raw),
+    }
+    placed = False
+    if isinstance(sink, dict):
+        sink.setdefault("diagnostics", []).append(item)
+        placed = True
+    elif isinstance(sink, list):
+        sink.append(item)
+        placed = True
+    elif sink is not None and hasattr(sink, "__dict__"):
+        entries = sink.__dict__.setdefault("diagnostics", [])
+        if isinstance(entries, list):
+            entries.append(item)
+            placed = True
+    if not placed:
+        try:
+            print(json.dumps(item, sort_keys=True, ensure_ascii=False),
+                  file=sys.stderr)
+        except (OSError, ValueError, TypeError):
+            pass
+    return item
+
+
 def _digest_obj(obj):
     body = json.dumps(obj, sort_keys=True, separators=(",", ":"),
                       ensure_ascii=False) + "\n"
@@ -76,8 +117,8 @@ def _emit(env, text):
     out.write(text + "\n")
     try:
         out.flush()
-    except Exception:
-        pass
+    except Exception as exc:
+        _record_diag(env, 'main', 'emit_flush', exc)
 
 
 def _default_preflight(env):
@@ -808,8 +849,8 @@ def _input_digests(env, run_id, store, common):
 def _write_result(store, doc):
     try:
         store.write_json("result.json", doc)
-    except Exception:
-        pass
+    except Exception as exc:
+        _record_diag(doc, 'main', 'write_result', exc)
 
 
 def _run_dry(env, args):
@@ -854,6 +895,7 @@ def _run_dry(env, args):
         except Exception as exc:
             reason = getattr(exc, "reason", None) or str(exc) or type(exc).__name__
             checks[name] = {"ok": False, "error": reason}
+            _record_diag(report, 'main', 'dry_' + name, exc)
             report["errors"].append(name + "_check_failed")
     report["checks"] = checks
     report["ok"] = not report["errors"]
@@ -906,6 +948,7 @@ def _run_provision(env, args):
         return 0
     except Exception as exc:
         reason = getattr(exc, "reason", None) or str(exc) or type(exc).__name__
+        _record_diag(env, 'main', 'provision_carrier', exc)
         store.append_event("failure", {"mode": "provision-carrier",
                                        "reason": reason})
         _write_result(store, {"ok": False, "mode": "provision-carrier",
@@ -982,6 +1025,7 @@ def _run_stage_only(env, args):
         return 0 if ok else 2
     except Exception as exc:
         error = getattr(exc, "reason", None) or str(exc) or type(exc).__name__
+        _record_diag(env, 'main', 'stage_only', exc)
         if common is not None:
             transitions = common["transitions"]
         try:
@@ -997,6 +1041,7 @@ def _run_stage_only(env, args):
                     "error_path": True,
                 })
         except Exception as rec_exc:
+            _record_diag(env, 'main', 'stage_only_recover', rec_exc)
             recovery = {"ok": False, "clean": False,
                         "error": type(rec_exc).__name__}
         store.append_event("failure", {"mode": "stage-only",
@@ -1026,6 +1071,236 @@ def _countdown(env, run_id, approval, boot_sha16):
     return seconds
 
 
+def _boot_prepare_cycle(env, store, run_id, common, backend):
+    inputs = _approved_inputs(env, run_id, store, common)
+    report = backend.prepare(inputs)
+    if not isinstance(report, dict):
+        raise RunAbort("backend_prepare_report_invalid")
+    clean_report = store.write_json("prepare-report.json", report)
+    gate_checks = gates.validate_prepare_report(
+        clean_report, expected_boot_sha16=common["boot_sha16"])
+    store.append_event("gates", {
+        "ok": True, "checks": gate_checks,
+        "run_id": run_id, "mode": "boot",
+    })
+    common["transition"]("PREPARED", gates_ok=True,
+                         tables_used=str(clean_report["tables"]["used"]),
+                         published=str(clean_report["published"]),
+                         entry_checks_pass=True)
+    input_digests = _input_digests(env, run_id, store, common)
+    now_wall, now_mono = env.wall(), env.mono()
+    approval = receipts.make_approval(
+        run_id, common["boot_sha16"], input_digests,
+        now_wall, now_mono, lifetime=APPROVAL_LIFETIME_S)
+    store.write_json("approval.json", approval)
+    approval_sha = receipts.approval_digest(approval)
+    common["transition"]("APPROVED", approval_digest=approval_sha)
+    return inputs, gate_checks, input_digests, approval, approval_sha
+
+
+def _boot_perform_recheck(env, store, run_id, approval, stage):
+    current_boot = env.current_boot_sha16()
+    if not current_boot:
+        raise RunAbort("boot_identity_unavailable")
+    current_inputs = env.recompute_inputs(store.run_dir)
+    check = receipts.verify_approval(
+        approval, current_boot, current_inputs,
+        env.wall(), env.mono())
+    prep_again = store.read_json("prepare-report.json")
+    gate_again = gates.validate_prepare_report(
+        prep_again, expected_boot_sha16=current_boot)
+    doc = {
+        "ok": True,
+        "stage": stage,
+        "run_id": run_id,
+        "stock_boot_sha16": current_boot,
+        "approval_digest": check["digest"],
+        "approval_age_s": check["age_s"],
+        "approval_remaining_s": check["remaining_s"],
+        "gates": gate_again,
+        "checked_epoch": int(env.wall()),
+        "checked_mono": float(env.mono()),
+    }
+    store.write_json("final-recheck.json", doc)
+    store.append_event("recheck", {
+        "stage": stage, "ok": True,
+        "boot_sha16": current_boot,
+        "approval_remaining_s": check["remaining_s"],
+    })
+    return doc
+
+
+def _boot_build_tx(run_id, common, approval, approval_sha, input_digests,
+                   inputs, store, countdown_seconds):
+    return {
+        "run_id": run_id,
+        "mode": "boot",
+        "stock_boot_sha16": common["boot_sha16"],
+        "approval": approval,
+        "approval_digest": approval_sha,
+        "current_inputs": input_digests,
+        "run_dir": str(store.run_dir),
+        "stagec_dir": str(Path(store.run_dir) / "stagec-work"),
+        "module_path": inputs["module_path"],
+        "base_payload_path": inputs["base_payload_path"],
+        "control_page_path": inputs["control_page_path"],
+        "manifest_path": inputs.get("manifest_path", ""),
+        "module_sha256": inputs.get("module_sha256"),
+        "base_payload_sha256": inputs.get("base_payload_sha256"),
+        "control_page_sha256": inputs.get("control_page_sha256"),
+        "dtb_path": inputs["dtb_path"],
+        "initrd_path": inputs["initrd_path"],
+        "tools_stage_c_dir": inputs["tools_stage_c_dir"],
+        "countdown_seconds": countdown_seconds,
+    }
+
+
+def _boot_write_intent(env, store, run_id, common, approval, approval_sha,
+                       input_digests, countdown_seconds, backend):
+    intent = {
+        "schema": 1,
+        "kind": "vivo-nopc-handoff-intent",
+        "run_id": run_id,
+        "nonce": approval["nonce"],
+        "approval_digest": approval_sha,
+        "stock_boot_sha16": common["boot_sha16"],
+        "issued_wall": float(env.wall()),
+        "issued_mono": float(env.mono()),
+        "manual_return": True,
+        "timers": dict(receipts.TIMERS),
+        "input_digests": input_digests,
+        "quiesce_proof_sha256": _digest_obj(
+            store.read_json("quiesce-proof.json")),
+        "backend": type(backend).__name__,
+        "single_attempt": True,
+        "countdown_seconds": countdown_seconds,
+    }
+    clean_intent = store.write_json("handoff.intent", intent)
+    common["transition"]("HANDOFF_INTENT",
+                         handoff_intent_sha256=_digest_obj(clean_intent),
+                         single_attempt=True)
+
+
+def _boot_invoke_handoff(backend, tx, store):
+    try:
+        handoff_outcome = backend.handoff_once(tx)
+    except Exception as exc:
+        handoff_outcome = {
+            "ok": False, "outcome": "error",
+            "error": str(exc) or type(exc).__name__,
+        }
+        _record_diag(handoff_outcome, "main", "handoff_once", exc)
+    store.write_json("handoff-result.json", handoff_outcome)
+    store.append_event("handoff_once_returned", {
+        "ok": bool(isinstance(handoff_outcome, dict)
+                   and handoff_outcome.get("ok")),
+        "outcome": (handoff_outcome.get("outcome")
+                    if isinstance(handoff_outcome, dict) else None),
+        "result": (handoff_outcome.get("result")
+                   if isinstance(handoff_outcome, dict) else None),
+        "native_jump_attempted": (
+            handoff_outcome.get("native_jump_attempted")
+            if isinstance(handoff_outcome, dict) else None),
+    })
+    return handoff_outcome
+
+
+def _boot_recover_after_handoff(env, store, backend, tx, handoff_outcome):
+    try:
+        recovery = backend.recover_prejump(tx)
+        store.write_json("recovery.json", recovery)
+        store.append_event("recover_prejump", {
+            "ok": bool(recovery.get("ok")),
+            "clean": bool(recovery.get("clean")),
+        })
+    except Exception as exc:
+        _record_diag(handoff_outcome, "main",
+                     "recover_prejump_after_handoff", exc)
+
+
+def _boot_finalize_success(env, store, run_id, transitions, gate_checks,
+                           recheck_doc, countdown_seconds, handoff_outcome):
+    ok = bool(isinstance(handoff_outcome, dict)
+              and handoff_outcome.get("ok") is True)
+    final_state = "HANDOFF_INTENT"
+    active = receipts.read_active_run(env.state_dir) or {}
+    active.update({
+        "state": final_state,
+        "handoff_intent": True,
+        "handoff_outcome": (handoff_outcome.get("outcome")
+                            if isinstance(handoff_outcome, dict) else None),
+        "handoff_result": (handoff_outcome.get("result")
+                           if isinstance(handoff_outcome, dict) else None),
+        "updated_epoch": int(env.wall()),
+        "updated_mono": float(env.mono()),
+    })
+    receipts.write_active_run(env.state_dir, active)
+    _write_result(store, {
+        "ok": ok, "mode": "boot", "run_id": run_id,
+        "states": list(transitions),
+        "handoff_performed": True,
+        "handoff_outcome": handoff_outcome,
+        "gate_checks": gate_checks,
+        "final_recheck": recheck_doc,
+        "countdown_seconds": countdown_seconds,
+    })
+    _emit(env, json.dumps({
+        "mode": "boot", "ok": ok, "run_id": run_id,
+        "final_state": final_state,
+        "handoff_outcome": (handoff_outcome.get("outcome")
+                            if isinstance(handoff_outcome, dict) else None),
+        "handoff_result": (handoff_outcome.get("result")
+                           if isinstance(handoff_outcome, dict) else None),
+    }, sort_keys=True))
+    return ok
+
+
+def _boot_handle_error(env, store, run_id, exc, common, state, backend, tx):
+    error = getattr(exc, "reason", None) or str(exc) or type(exc).__name__
+    _record_diag(state["diagnostics"], "main", "run_boot", exc)
+    transitions = state["transitions"]
+    if common is not None:
+        transitions = common["transitions"]
+    if state["quiesced"] and backend is not None and tx is not None:
+        try:
+            recovery = backend.recover_prejump(tx)
+            store.write_json("recovery.json", recovery)
+            store.append_event("recover_prejump", {
+                "ok": bool(isinstance(recovery, dict)
+                           and recovery.get("ok")),
+                "reason": error,
+            })
+        except Exception as rec_exc:
+            _record_diag(state["diagnostics"], "main",
+                         "recover_prejump", rec_exc)
+    store.append_event("failure", {"mode": "boot", "reason": error})
+    try:
+        active = receipts.read_active_run(env.state_dir) or {
+            "run_id": run_id, "mode": "boot",
+            "states": transitions,
+        }
+        active["last_error"] = error
+        active["updated_epoch"] = int(env.wall())
+        active["updated_mono"] = float(env.mono())
+        receipts.write_active_run(env.state_dir, active)
+    except Exception as active_exc:
+        _record_diag(state["diagnostics"], "main",
+                     "active_run_update", active_exc)
+    result_doc = {
+        "ok": False, "mode": "boot", "run_id": run_id,
+        "states": transitions, "error": error,
+        "handoff_performed": bool(
+            (store.run_dir / "handoff.intent").exists()),
+    }
+    if state["diagnostics"]:
+        result_doc["diagnostics"] = list(state["diagnostics"])
+    _write_result(store, result_doc)
+    _emit(env, json.dumps({"mode": "boot", "ok": False,
+                           "run_id": run_id, "error": error},
+                          sort_keys=True))
+    return 2
+
+
 def _run_boot(env, args):
     _prepare_dirs(env)
     run_id = args.run_id or _new_run_id(env)
@@ -1038,103 +1313,33 @@ def _run_boot(env, args):
         return 3
     store = receipts.ReceiptStore(env.runs_dir / run_id)
     backend = env.get_backend()
-    transitions = []
     common = None
-    error = None
-    handoff_outcome = None
-    quiesced = False
     tx = None
+    state = {"transitions": [], "quiesced": False, "diagnostics": []}
     try:
         _check_prior_handoff(env)
         common = _common_stages(env, store, run_id, "boot")
-        transitions = common["transitions"]
-        inputs = _approved_inputs(env, run_id, store, common)
-        report = backend.prepare(inputs)
-        if not isinstance(report, dict):
-            raise RunAbort("backend_prepare_report_invalid")
-        clean_report = store.write_json("prepare-report.json", report)
-        gate_checks = gates.validate_prepare_report(
-            clean_report, expected_boot_sha16=common["boot_sha16"])
-        store.append_event("gates", {
-            "ok": True, "checks": gate_checks,
-            "run_id": run_id, "mode": "boot",
-        })
-        common["transition"]("PREPARED", gates_ok=True,
-                             tables_used=str(clean_report["tables"]["used"]),
-                             published=str(clean_report["published"]),
-                             entry_checks_pass=True)
-        input_digests = _input_digests(env, run_id, store, common)
-        now_wall, now_mono = env.wall(), env.mono()
-        approval = receipts.make_approval(
-            run_id, common["boot_sha16"], input_digests,
-            now_wall, now_mono, lifetime=APPROVAL_LIFETIME_S)
-        store.write_json("approval.json", approval)
-        approval_sha = receipts.approval_digest(approval)
-        common["transition"]("APPROVED", approval_digest=approval_sha)
-
-        def perform_recheck(stage):
-            current_boot = env.current_boot_sha16()
-            if not current_boot:
-                raise RunAbort("boot_identity_unavailable")
-            current_inputs = env.recompute_inputs(store.run_dir)
-            check = receipts.verify_approval(
-                approval, current_boot, current_inputs,
-                env.wall(), env.mono())
-            prep_again = store.read_json("prepare-report.json")
-            gate_again = gates.validate_prepare_report(
-                prep_again, expected_boot_sha16=current_boot)
-            doc = {
-                "ok": True,
-                "stage": stage,
-                "run_id": run_id,
-                "stock_boot_sha16": current_boot,
-                "approval_digest": check["digest"],
-                "approval_age_s": check["age_s"],
-                "approval_remaining_s": check["remaining_s"],
-                "gates": gate_again,
-                "checked_epoch": int(env.wall()),
-                "checked_mono": float(env.mono()),
-            }
-            store.write_json("final-recheck.json", doc)
-            store.append_event("recheck", {
-                "stage": stage, "ok": True,
-                "boot_sha16": current_boot,
-                "approval_remaining_s": check["remaining_s"],
-            })
-            return doc
-
-        recheck_doc = perform_recheck("post-approval")
+        state["transitions"] = common["transitions"]
+        (inputs, gate_checks, input_digests, approval,
+         approval_sha) = _boot_prepare_cycle(
+            env, store, run_id, common, backend)
+        recheck_doc = _boot_perform_recheck(
+            env, store, run_id, approval, "post-approval")
         common["transition"]("RECHECK_OK",
                              approval_digest=approval_sha,
                              approval_remaining_s=recheck_doc[
                                  "approval_remaining_s"])
         countdown_seconds = _countdown(
             env, run_id, approval, common["boot_sha16"])
-        recheck_doc = perform_recheck("post-countdown")
-        tx = {
-            "run_id": run_id,
-            "mode": "boot",
-            "stock_boot_sha16": common["boot_sha16"],
-            "approval": approval,
-            "approval_digest": approval_sha,
-            "current_inputs": input_digests,
-            "run_dir": str(store.run_dir),
-            "stagec_dir": str(Path(store.run_dir) / "stagec-work"),
-            "module_path": inputs["module_path"],
-            "base_payload_path": inputs["base_payload_path"],
-            "control_page_path": inputs["control_page_path"],
-            "manifest_path": inputs.get("manifest_path", ""),
-            "module_sha256": inputs.get("module_sha256"),
-            "base_payload_sha256": inputs.get("base_payload_sha256"),
-            "control_page_sha256": inputs.get("control_page_sha256"),
-            "dtb_path": inputs["dtb_path"],
-            "initrd_path": inputs["initrd_path"],
-            "tools_stage_c_dir": inputs["tools_stage_c_dir"],
-            "countdown_seconds": countdown_seconds,
-        }
+        recheck_doc = _boot_perform_recheck(
+            env, store, run_id, approval, "post-countdown")
+        tx = _boot_build_tx(
+            run_id, common, approval, approval_sha, input_digests,
+            inputs, store, countdown_seconds)
         proof = backend.quiesce_hardware(tx)
-        quiesced = True
-        if not isinstance(proof, dict) or proof.get("adsp_offline") is not True:
+        state["quiesced"] = True
+        if (not isinstance(proof, dict)
+                or proof.get("adsp_offline") is not True):
             raise RunAbort("quiesce_failed")
         tx["quiesce_proof"] = proof
         store.write_json("quiesce-proof.json", proof)
@@ -1150,128 +1355,21 @@ def _run_boot(env, args):
         current_boot = env.current_boot_sha16()
         if current_boot != common["boot_sha16"]:
             raise RunAbort("boot_changed_after_quiesce")
-        intent = {
-            "schema": 1,
-            "kind": "vivo-nopc-handoff-intent",
-            "run_id": run_id,
-            "nonce": approval["nonce"],
-            "approval_digest": approval_sha,
-            "stock_boot_sha16": common["boot_sha16"],
-            "issued_wall": float(env.wall()),
-            "issued_mono": float(env.mono()),
-            "manual_return": True,
-            "timers": dict(receipts.TIMERS),
-            "input_digests": input_digests,
-            "quiesce_proof_sha256": _digest_obj(
-                store.read_json("quiesce-proof.json")),
-            "backend": type(backend).__name__,
-            "single_attempt": True,
-            "countdown_seconds": countdown_seconds,
-        }
-        clean_intent = store.write_json("handoff.intent", intent)
-        common["transition"]("HANDOFF_INTENT",
-                             handoff_intent_sha256=_digest_obj(clean_intent),
-                             single_attempt=True)
-        try:
-            handoff_outcome = backend.handoff_once(tx)
-        except Exception as exc:
-            handoff_outcome = {
-                "ok": False, "outcome": "error",
-                "error": str(exc) or type(exc).__name__,
-            }
-        store.write_json("handoff-result.json", handoff_outcome)
-        store.append_event("handoff_once_returned", {
-            "ok": bool(isinstance(handoff_outcome, dict)
-                       and handoff_outcome.get("ok")),
-            "outcome": (handoff_outcome.get("outcome")
-                        if isinstance(handoff_outcome, dict) else None),
-            "result": (handoff_outcome.get("result")
-                       if isinstance(handoff_outcome, dict) else None),
-            "native_jump_attempted": (
-                handoff_outcome.get("native_jump_attempted")
-                if isinstance(handoff_outcome, dict) else None),
-        })
+        _boot_write_intent(
+            env, store, run_id, common, approval, approval_sha,
+            input_digests, countdown_seconds, backend)
+        handoff_outcome = _boot_invoke_handoff(backend, tx, store)
         if (isinstance(handoff_outcome, dict)
                 and handoff_outcome.get("ok") is not True):
-            try:
-                recovery = backend.recover_prejump(tx)
-                store.write_json("recovery.json", recovery)
-                store.append_event("recover_prejump", {
-                    "ok": bool(recovery.get("ok")),
-                    "clean": bool(recovery.get("clean")),
-                })
-            except Exception:
-                pass
-        ok = bool(isinstance(handoff_outcome, dict)
-                  and handoff_outcome.get("ok") is True)
-        final_state = "HANDOFF_INTENT"
-        active = receipts.read_active_run(env.state_dir) or {}
-        active.update({
-            "state": final_state,
-            "handoff_intent": True,
-            "handoff_outcome": (handoff_outcome.get("outcome")
-                                if isinstance(handoff_outcome, dict) else None),
-            "handoff_result": (handoff_outcome.get("result")
-                               if isinstance(handoff_outcome, dict) else None),
-            "updated_epoch": int(env.wall()),
-            "updated_mono": float(env.mono()),
-        })
-        receipts.write_active_run(env.state_dir, active)
-        _write_result(store, {
-            "ok": ok, "mode": "boot", "run_id": run_id,
-            "states": list(transitions),
-            "handoff_performed": True,
-            "handoff_outcome": handoff_outcome,
-            "gate_checks": gate_checks,
-            "final_recheck": recheck_doc,
-            "countdown_seconds": countdown_seconds,
-        })
-        _emit(env, json.dumps({
-            "mode": "boot", "ok": ok, "run_id": run_id,
-            "final_state": final_state,
-            "handoff_outcome": (handoff_outcome.get("outcome")
-                                if isinstance(handoff_outcome, dict) else None),
-            "handoff_result": (handoff_outcome.get("result")
-                               if isinstance(handoff_outcome, dict) else None),
-        }, sort_keys=True))
+            _boot_recover_after_handoff(
+                env, store, backend, tx, handoff_outcome)
+        ok = _boot_finalize_success(
+            env, store, run_id, common["transitions"], gate_checks,
+            recheck_doc, countdown_seconds, handoff_outcome)
         return 0 if ok else 2
     except Exception as exc:
-        error = getattr(exc, "reason", None) or str(exc) or type(exc).__name__
-        if common is not None:
-            transitions = common["transitions"]
-        if quiesced and backend is not None and tx is not None:
-            try:
-                recovery = backend.recover_prejump(tx)
-                store.write_json("recovery.json", recovery)
-                store.append_event("recover_prejump", {
-                    "ok": bool(isinstance(recovery, dict)
-                               and recovery.get("ok")),
-                    "reason": error,
-                })
-            except Exception:
-                pass
-        store.append_event("failure", {"mode": "boot", "reason": error})
-        try:
-            active = receipts.read_active_run(env.state_dir) or {
-                "run_id": run_id, "mode": "boot",
-                "states": transitions,
-            }
-            active["last_error"] = error
-            active["updated_epoch"] = int(env.wall())
-            active["updated_mono"] = float(env.mono())
-            receipts.write_active_run(env.state_dir, active)
-        except Exception:
-            pass
-        _write_result(store, {
-            "ok": False, "mode": "boot", "run_id": run_id,
-            "states": transitions, "error": error,
-            "handoff_performed": bool(
-                (store.run_dir / "handoff.intent").exists()),
-        })
-        _emit(env, json.dumps({"mode": "boot", "ok": False,
-                               "run_id": run_id, "error": error},
-                              sort_keys=True))
-        return 2
+        return _boot_handle_error(
+            env, store, run_id, exc, common, state, backend, tx)
     finally:
         lock.release()
 
