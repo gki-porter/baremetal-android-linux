@@ -525,102 +525,104 @@ class UnmountIdentityTest(unittest.TestCase):
         self.assertIsNone(self.s2._mount_for(ambiguous, target))
 
     def test_apply_mount_plan_records_fresh_mount_identity(self):
-        target = "/mnt/fake"
-        plan = {
-            "kde_root": target,
-            "home_target": target,
-            "persistent_ext4": target,
-            "operations": [{
-                "id": "persistent_ext4_mount",
-                "required": True,
-                "fstype": "ext4",
-                "source": "/dev/fake",
-                "target": target,
-                "options": "rw,noatime",
-                "action": "mount",
-            }],
-        }
-        mounts = [{"target": target, "mount_id": "7"}]
-        result = self.s2.apply_mount_plan(
-            plan,
-            run=lambda argv, timeout=15: subprocess.CompletedProcess(
-                argv, 0, "", ""),
-            mounts_reader=lambda: list(mounts))
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["owned_mounts"][0]["mount_id"], "7")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = (Path(tmp) / "fake").as_posix()
+            plan = {
+                "kde_root": target,
+                "home_target": target,
+                "persistent_ext4": target,
+                "operations": [{
+                    "id": "persistent_ext4_mount",
+                    "required": True,
+                    "fstype": "ext4",
+                    "source": "/dev/fake",
+                    "target": target,
+                    "options": "rw,noatime",
+                    "action": "mount",
+                }],
+            }
+            mounts = [{"target": target, "mount_id": "7"}]
+            result = self.s2.apply_mount_plan(
+                plan,
+                run=lambda argv, timeout=15: subprocess.CompletedProcess(
+                    argv, 0, "", ""),
+                mounts_reader=lambda: list(mounts))
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["owned_mounts"][0]["mount_id"], "7")
 
-        missing = self.s2.apply_mount_plan(
-            plan,
-            run=lambda argv, timeout=15: subprocess.CompletedProcess(
-                argv, 0, "", ""),
-            mounts_reader=lambda: [])
-        self.assertFalse(missing["ok"])
-        self.assertEqual(missing["operations"][0]["reason"],
-                         "mount_identity_missing")
-        self.assertIsNone(missing["owned_mounts"][0]["mount_id"])
+            missing = self.s2.apply_mount_plan(
+                plan,
+                run=lambda argv, timeout=15: subprocess.CompletedProcess(
+                    argv, 0, "", ""),
+                mounts_reader=lambda: [])
+            self.assertFalse(missing["ok"])
+            self.assertEqual(missing["operations"][0]["reason"],
+                             "mount_identity_missing")
+            self.assertIsNone(missing["owned_mounts"][0]["mount_id"])
 
     def test_apply_mount_plan_refuses_stacked_capture_snapshot(self):
-        target = "/mnt/kde_root"
-        plan = {
-            "kde_root": target,
-            "home_target": target,
-            "persistent_ext4": target,
-            "operations": [{
-                "id": "overlay_mount",
-                "required": True,
-                "fstype": "overlay",
-                "source": "overlay",
-                "options": "lowerdir=/mnt/lower,upperdir=/mnt/upper,"
-                           "workdir=/mnt/work",
-                "target": target,
-                "action": "mount",
-            }],
-        }
-        # An already-owned id=11 is overmounted by a foreign id=12 before
-        # apply_mount_plan captures the fresh ownership snapshot.
-        mounts = [
-            {"target": target, "mount_id": "11"},
-            {"target": target, "mount_id": "12"},
-        ]
-        mount_calls = []
-        umount_calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            target = (Path(tmp) / "kde_root").as_posix()
+            plan = {
+                "kde_root": target,
+                "home_target": target,
+                "persistent_ext4": target,
+                "operations": [{
+                    "id": "overlay_mount",
+                    "required": True,
+                    "fstype": "overlay",
+                    "source": "overlay",
+                    "options": "lowerdir=/mnt/lower,upperdir=/mnt/upper,"
+                               "workdir=/mnt/work",
+                    "target": target,
+                    "action": "mount",
+                }],
+            }
+            # An already-owned id=11 is overmounted by a foreign id=12 before
+            # apply_mount_plan captures the fresh ownership snapshot.
+            mounts = [
+                {"target": target, "mount_id": "11"},
+                {"target": target, "mount_id": "12"},
+            ]
+            mount_calls = []
+            umount_calls = []
 
-        def runner(argv, timeout=15):
-            if argv[0] == "mount":
-                mount_calls.append(list(argv))
-                return subprocess.CompletedProcess(argv, 0, "", "")
-            if argv[0] == "umount":
-                umount_calls.append(list(argv))
-                # A real umount against this path would remove the topmost
-                # foreign mount id=12.
-                mounts.pop()
-                return subprocess.CompletedProcess(argv, 0, "", "")
-            return subprocess.CompletedProcess(argv, 1, "", "unexpected")
+            def runner(argv, timeout=15):
+                if argv[0] == "mount":
+                    mount_calls.append(list(argv))
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if argv[0] == "umount":
+                    umount_calls.append(list(argv))
+                    # A real umount against this path would remove the topmost
+                    # foreign mount id=12.
+                    mounts.pop()
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                return subprocess.CompletedProcess(argv, 1, "", "unexpected")
 
-        def reader():
-            return [dict(item) for item in mounts]
+            def reader():
+                return [dict(item) for item in mounts]
 
-        result = self.s2.apply_mount_plan(
-            plan, run=runner, mounts_reader=reader)
-        self.assertEqual(len(mount_calls), 1)
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["operations"][0]["reason"],
-                         "stacked_mount_conflict")
-        self.assertEqual(result["operations"][0]["stacked_mount_ids"],
-                         ["11", "12"])
-        self.assertEqual(len(result["owned_mounts"]), 1)
-        # Capture must never record the outer foreign id=12 as owned.
-        self.assertIsNone(result["owned_mounts"][0]["mount_id"])
+            result = self.s2.apply_mount_plan(
+                plan, run=runner, mounts_reader=reader)
+            self.assertEqual(len(mount_calls), 1)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["operations"][0]["reason"],
+                             "stacked_mount_conflict")
+            self.assertEqual(result["operations"][0]["stacked_mount_ids"],
+                             ["11", "12"])
+            self.assertEqual(len(result["owned_mounts"]), 1)
+            # Capture must never record the outer foreign id=12 as owned.
+            self.assertIsNone(result["owned_mounts"][0]["mount_id"])
 
-        unmount_results = self.s2._unmount_owned(
-            result["owned_mounts"], run=runner, mounts_reader=reader)
-        self.assertEqual(umount_calls, [])
-        self.assertEqual(len(unmount_results), 1)
-        self.assertFalse(unmount_results[0]["ok"])
-        self.assertEqual(unmount_results[0]["reason"],
-                         "stacked_mount_conflict")
-        self.assertEqual([item["mount_id"] for item in mounts],
-                         ["11", "12"])
+            unmount_results = self.s2._unmount_owned(
+                result["owned_mounts"], run=runner, mounts_reader=reader)
+            self.assertEqual(umount_calls, [])
+            self.assertEqual(len(unmount_results), 1)
+            self.assertFalse(unmount_results[0]["ok"])
+            self.assertEqual(unmount_results[0]["reason"],
+                             "stacked_mount_conflict")
+            self.assertEqual([item["mount_id"] for item in mounts],
+                             ["11", "12"])
 
 
 class SafeReturnAndThermalTest(unittest.TestCase):
