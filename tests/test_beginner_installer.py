@@ -586,6 +586,30 @@ class BeginnerInstallerTest(unittest.TestCase):
         self.assertIn("python.org", text)
         self.assertIn("Python 3.10", text)
 
+    def test_auto_init_m3_when_package_present_and_opt_out(self):
+        mod = load_install_module()
+        artifacts_with_pkg = {
+            "package": {"found": True, "abs_path": "/tmp/release.tar"},
+            "rootfs": {"found": False, "abs_path": None},
+            "python_runtime": {"found": False, "abs_path": None},
+        }
+        artifacts_no_pkg = {
+            "package": {"found": False, "abs_path": None},
+            "rootfs": {"found": False, "abs_path": None},
+            "python_runtime": {"found": False, "abs_path": None},
+        }
+        args_default = mod.parse_args(["--apply"])
+        self.assertIn(
+            "--init-m3",
+            mod.build_deployer_args(args_default, artifacts_with_pkg, False))
+        self.assertNotIn(
+            "--init-m3",
+            mod.build_deployer_args(args_default, artifacts_no_pkg, False))
+        args_opt_out = mod.parse_args(["--apply", "--no-init-m3"])
+        self.assertNotIn(
+            "--init-m3",
+            mod.build_deployer_args(args_opt_out, artifacts_with_pkg, False))
+
 
 if __name__ == "__main__":
     unittest.main()

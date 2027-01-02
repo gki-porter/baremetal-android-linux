@@ -830,6 +830,8 @@ def build_deployer_args(args: argparse.Namespace, artifacts: dict,
             ("python_runtime", "--python-runtime")):
         if artifacts[kind]["found"]:
             deploy_args.extend([flag, artifacts[kind]["abs_path"]])
+    if artifacts["package"]["found"] and not getattr(args, "no_init_m3", False):
+        deploy_args.append("--init-m3")
     if args.serial:
         deploy_args.extend(["--serial", args.serial])
     if args.yes:
@@ -1115,6 +1117,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "connected (never printed or written to report)")
     parser.add_argument("--yes", action="store_true",
                         help="pass --yes through to deploy-from-pc.py")
+    parser.add_argument("--no-init-m3", action="store_true",
+                        help="skip automatic --init-m3 when deploying a "
+                             "release package (for devices with existing "
+                             "M3 metadata)")
     return parser.parse_args(argv)
 
 

@@ -55,6 +55,7 @@
 | 内核版本或 OTA 不匹配（非 `6.12.58` 或偏移变化） | 机型一致但安卓 OTA 版本不同 | 运行只读 OTA 校准：`python3 tools/ota_calibrate/calibrate_ota.py --profile devices/vivo-pad6-pro-sm8850/device.yaml --out out/ota-profile.json`，再按 `docs/PORTING_GUIDE_zh.md` 核对差异 |
 | `Missing local artifacts`（缺 `release.tar` / `kde-rootfs.img` / `python-runtime`） | 开源仓按规范不随仓分发二进制和镜像 | 明确指出缺少哪几个文件，直接按上方第二步帮我本地构建或提示我放入 `out/` 目录后重跑 |
 | `Permission denied`（`adb push` 直接推 `/data/adb/` 失败） | 正常现象，ADB Shell 默认无权直写 `/data/adb/` | 确认调用的是 `install.py` / `deploy-from-pc.py`（已内置经 `/data/local/tmp` 中转再由 `su` 原子搬运）；不要手动 `adb push` 到 `/data/adb/` |
+| `release_m3_assets_missing`（`--provision-carrier` 报错） | 空白设备 `/data/adb/vivo-native/releases/current/assets/` 尚无 M3 元数据 | 使用 `install.py --apply`（已默认自动附加 `--init-m3`），或直接调用 `deploy-from-pc.py` 时显式加上 `--init-m3` |
 | `--stage-only` 四门禁失败（`kernel_first` / `tables.used=5` / `published=448` / `entry_checks_pass`） | 载荷/DTB 布局或内核资产校验未通过 | **严禁强行跳转**；读取 `prepare-report.json` 定位具体失败门禁，核对 `release-manifest.json` 哈希与本地构建资产，修复后重新 `--stage-only` |
 | 拔线启动黑屏或卡死 | 可能是早期启动异常或电源管理问题 | 指导我**长按电源键约 10 秒**强制重启回原厂 Android，连回电脑后用 `python3 tools/diagnostics/decode_pstore.py` 采集并解析 `pstore` 日志定位根因 |
 | `unrecognized arguments: --app` 等参数错误 | `install.py` / helper 已关闭参数缩写防误触发 | 使用完整参数名 `--apply` / `--dry-run` / `--doctor` |
