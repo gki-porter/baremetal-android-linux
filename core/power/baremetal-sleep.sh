@@ -124,6 +124,7 @@ STATE=$TMP_DIR/baremetal-sleep.state
 LOCK_DIR=$TMP_DIR/baremetal-sleep.lock
 BL=${BML_SLEEP_BACKLIGHT:-$SYS/class/backlight/panel0-backlight}
 DSI_DPMS=${BML_SLEEP_DPMS:-$SYS/class/drm/card0-DSI-1/dpms}
+HUNG_TASK_ENABLE_PATH="${HUNG_TASK_ENABLE_PATH:-/sys/kernel/hung_ctl/hung_task_enable}"
 POWER_STATE=$SYS/power/state
 POWER_SUPPLY=$SYS/class/power_supply
 TOUCH_CLASS_NAME=${BML_SLEEP_TOUCH_CLASS:-touch}
@@ -182,6 +183,9 @@ num_or_0() {
 read_trim() {
     v=$(cat "$1" 2>/dev/null) || v=""
     printf '%s' "$v" | tr -d '\r\n'
+}
+trim_ws() {
+    printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
 }
 state_get() {
     k=$1; f=${2:-$STATE}
@@ -1085,6 +1089,28 @@ do_bt_restore() {
     [ "$ok" -eq 1 ]
 }
 
+disable_hung_task_guard() {
+    if [ ! -e "$HUNG_TASK_ENABLE_PATH" ]; then
+        log "HUNG_TASK status=absent path=$HUNG_TASK_ENABLE_PATH"
+        return 0
+    fi
+    ht_before=$(trim_ws "$(read_trim "$HUNG_TASK_ENABLE_PATH")")
+    if [ "$ht_before" = "off" ]; then
+        log "HUNG_TASK status=already_off before=off after=off rc=0"
+        return 0
+    fi
+    ht_rc=0
+    printf 'off' > "$HUNG_TASK_ENABLE_PATH" 2>/dev/null || ht_rc=$?
+    ht_after=$(trim_ws "$(read_trim "$HUNG_TASK_ENABLE_PATH")")
+    if [ "$ht_rc" -eq 0 ] && [ "$ht_after" = "off" ]; then
+        ht_status="disabled"
+    else
+        ht_status="mismatch"
+    fi
+    log "HUNG_TASK status=$ht_status before=$ht_before after=$ht_after rc=$ht_rc"
+    return 0
+}
+
 do_second_blank_guard() {
     dpms=$(read_trim "$DSI_DPMS")
     br=$(num_or_0 "$(read_trim "$BL/brightness")")
@@ -1377,6 +1403,7 @@ run_sleep() {
     else
         log "WIFI_DOWN skip=initial_state_was_down_or_absent"
     fi
+    disable_hung_task_guard
     sync 2>/dev/null || true
     succ0=$(num_or_0 "$(read_trim "$SYS/power/suspend_stats/success")")
     fail0=$(num_or_0 "$(read_trim "$SYS/power/suspend_stats/fail")")

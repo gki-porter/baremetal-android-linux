@@ -876,11 +876,11 @@ def build_mount_plan(kde_root=KDE_ROOT, lower=KDE_LOWER,
                      sys_class_block=Path("/sys/class/block")):
     """Build the phased persist + rootfs mount plan.
 
-    Phase 1 validates and mounts ``/mnt/m3-persist`` plus its stack
-    directories.  Phase 2 (kde-rootfs image resolution, loop mount, overlay
-    and home bind) is only finalized after phase 1 succeeds, so an image
-    stored inside the persistent filesystem is never inspected before that
-    filesystem is mounted.
+    Phase 1 validates and mounts ``/mnt/m3-persist`` only.  After execution
+    confirms it in a single fresh mountinfo snapshot, phase 2 creates the
+    persistent stack directories and resolves the rootfs image, loop mount,
+    overlay and home bind, so an image stored inside the persistent
+    filesystem is never inspected before that filesystem is mounted.
     """
     kde_root = Path(kde_root)
     lower = Path(lower)
@@ -901,7 +901,7 @@ def build_mount_plan(kde_root=KDE_ROOT, lower=KDE_LOWER,
     stack_operations = _stack_directory_operations(
         overlay_upper, overlay_work, persist_home, kde_root)
     for operation in stack_operations:
-        operation["phase"] = "persist"
+        operation["phase"] = "rootfs"
     operations.extend(stack_operations)
     rootfs_operations, home_target = _rootfs_mount_operations(
         kde_root, lower, persist_root, overlay_upper, overlay_work,
@@ -1087,13 +1087,23 @@ def _apply_mount_action(operation, target, record, run, reader, owned):
 
 
 def _build_rootfs_operations(plan, mounts):
-    """Resolve phase 2 operations after the persistent mount is in place."""
+    """Resolve phase 2 operations after the persistent mount is verified.
+
+    The persistent-dependent stack directories are created only here, after
+    the phase 1 mount verification has confirmed /mnt/m3-persist, and the
+    rootfs entries are resolved from the same mountinfo snapshot.
+    """
+    stack_operations = _stack_directory_operations(
+        Path(plan["overlay_upper"]), Path(plan["overlay_work"]),
+        Path(plan["home_source"]), Path(plan["kde_root"]))
+    for operation in stack_operations:
+        operation["phase"] = "rootfs"
     operations, _home_target = _rootfs_mount_operations(
         Path(plan["kde_root"]), Path(plan["lowerdir"]),
         Path(plan["persistent_ext4"]), Path(plan["overlay_upper"]),
         Path(plan["overlay_work"]), Path(plan["home_source"]),
         tuple(plan.get("kde_rootfs_candidates") or ()), mounts, True, False)
-    return operations
+    return stack_operations + operations
 
 
 def _apply_operations(operations, records, result, run, reader, owned):
@@ -1264,13 +1274,17 @@ def apply_mount_plan(plan, run=None, mounts_reader=None):
         _apply_operations(persist_operations, records, result, run, reader,
                           owned)
         if result["ok"]:
+            # Single post-phase-1 snapshot used for both the mountinfo
+            # verification and the phase 2 rootfs operation resolution.
+            verified_snapshot = reader()
             mount_failure = _verify_persist_mount_before_rootfs(
-                plan, persist_operation, reader(), persist_probe)
+                plan, persist_operation, verified_snapshot, persist_probe)
             if mount_failure is not None:
                 records.append(mount_failure)
                 result["ok"] = False
         if result["ok"]:
-            rootfs_operations = _build_rootfs_operations(plan, reader())
+            rootfs_operations = _build_rootfs_operations(
+                plan, verified_snapshot)
             blocked = []
             if _blocked_required_operations(
                     {"operations": rootfs_operations}, blocked):

@@ -31,6 +31,7 @@
      - 构建 KDE rootfs（Linux/WSL，先 `--dry-run` 再构建）：`sudo sh tools/rootfs_builder/build_kde_rootfs.sh --output ./out/kde-rootfs.img`
      - 组装 `release.tar` + `release-manifest.json`：
        `python3 tools/release_builder/build_release_tar.py --out ./out/release.tar --original-init ./core/initrd/original-init --require-original-init --python-bin <aarch64-python3> --bridges-dir ./bridges/build --assets-dir ./out/kernel-assets --generate-manifest ./out/release-manifest.json --verify-double-build`
+   - **免编译一键组装（优先）**：若我已提供纯开源预编译附件包（`out/bml-prebuilt-*.tar.gz`、`out/prebuilt/`，或通过 `--prebuilt <目录或.tar.gz>` 指定），无需交叉编译器和 WSL：`install.py` 会校验 `prebuilt-manifest.json` 逐文件 SHA-256；当 `out/release.tar` 不存在时自动调用 `build_release_tar.py --verify-double-build` 生成 `out/release.tar` + `out/release-manifest.json` 并自动发现其中的 `python-runtime`。若预编译包缺少 manifest 或哈希校验失败（被篡改/损坏），必须 Fail-Closed 停止并向我汇报，严禁绕过校验；本地可用 `python3 tools/release_builder/pack_prebuilt_bundle.py --bridges-dir ./bridges/build --kernel-assets-dir ./out/kernel-assets --python-runtime-dir ./out/python-runtime --out ./out/bml-prebuilt-v0.5.1.tar.gz` 生成合规预编译包（严禁包含 `.mbn`/`.mdt`/`.b00`–`.b99`/`vendor/firmware` 等厂商固件）。
 3. **只读演练（零写入）**：
    - 执行：`python3 install.py --dry-run --lang zh --report ./out/dryrun-report.json`
    - 把即将推送的文件、目标路径和校验摘要发给我确认。
@@ -54,6 +55,7 @@
 | `Stock invariants failed`（`locked` / `vboot` / `SELinux` / `panic_on_oops` 不符） | 设备不在原厂绿锁强制态，或临时改动过内核参数 | 如实报告哪一项不符并立即停止写入，询问我是否先重启回纯净原厂系统 |
 | 内核版本或 OTA 不匹配（非 `6.12.58` 或偏移变化） | 机型一致但安卓 OTA 版本不同 | 运行只读 OTA 校准：`python3 tools/ota_calibrate/calibrate_ota.py --profile devices/vivo-pad6-pro-sm8850/device.yaml --out out/ota-profile.json`，再按 `docs/PORTING_GUIDE_zh.md` 核对差异 |
 | `Missing local artifacts`（缺 `release.tar` / `kde-rootfs.img` / `python-runtime`） | 开源仓按规范不随仓分发二进制和镜像 | 明确指出缺少哪几个文件，直接按上方第二步帮我本地构建或提示我放入 `out/` 目录后重跑 |
+| `--prebuilt` 报 `SHA-256 hash verification failed` / `prebuilt-manifest.json invalid` | 预编译附件包被篡改、损坏或缺少清单 | **严禁绕过校验**；重新获取/重新打包纯开源预编译包，核对 `prebuilt-manifest.json` 与逐文件 SHA-256 后重跑 `install.py --dry-run` |
 | `Permission denied`（`adb push` 直接推 `/data/adb/` 失败） | 正常现象，ADB Shell 默认无权直写 `/data/adb/` | 确认调用的是 `install.py` / `deploy-from-pc.py`（已内置经 `/data/local/tmp` 中转再由 `su` 原子搬运）；不要手动 `adb push` 到 `/data/adb/` |
 | `release_m3_assets_missing`（`--provision-carrier` 报错） | 空白设备 `/data/adb/vivo-native/releases/current/assets/` 尚无 M3 元数据 | 使用 `install.py --apply`（已默认自动附加 `--init-m3`），或直接调用 `deploy-from-pc.py` 时显式加上 `--init-m3` |
 | `--stage-only` 四门禁失败（`kernel_first` / `tables.used=5` / `published=448` / `entry_checks_pass`） | 载荷/DTB 布局或内核资产校验未通过 | **严禁强行跳转**；读取 `prepare-report.json` 定位具体失败门禁，核对 `release-manifest.json` 哈希与本地构建资产，修复后重新 `--stage-only` |

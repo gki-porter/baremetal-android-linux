@@ -21,6 +21,11 @@ English | [简体中文](BEGINNER_GUIDE_zh.md)
 
 > The repository ships no proprietary firmware, kernel modules, rootfs image or binaries; prepare them locally following the build steps in [README.md](../README.md).
 
+> **No-compiler one-click assembly (`--prebuilt`)**: if you already have a pure open-source prebuilt bundle (`.tar.gz` with a per-file SHA-256 `prebuilt-manifest.json`, containing no vendor firmware), place it at `out/prebuilt/` (unpacked directory) or `out/bml-prebuilt-*.tar.gz`, or pass `--prebuilt <dir-or-.tar.gz>`. When `out/release.tar` is absent, `install.py` verifies the prebuilt SHA-256 hashes and runs `tools/release_builder/build_release_tar.py --verify-double-build` locally to produce `out/release.tar` + `out/release-manifest.json` (auto-discovering the embedded `python-runtime`) — no cross compiler or WSL required on Windows / macOS / Linux. Any hash mismatch aborts fail-closed with a clear bilingual hint.
+>
+> Repack pure open-source prebuilt components locally:
+> `python3 tools/release_builder/pack_prebuilt_bundle.py --bridges-dir ./bridges/build --kernel-assets-dir ./out/kernel-assets --python-runtime-dir ./out/python-runtime --out ./out/bml-prebuilt-v0.5.1.tar.gz`
+
 ---
 
 ## 2. Double-Click One-Click Install (Recommended)
@@ -90,6 +95,7 @@ It checks `python3` and starts the same interactive wizard. Any command-line arg
 python install.py --doctor --lang en
 python install.py --dry-run --json --report plan.json
 python install.py --apply --package out/release.tar --rootfs out/kde-rootfs.img --python-runtime out/python-runtime-aarch64.tar.gz --yes
+python install.py --apply --prebuilt out/bml-prebuilt-v0.5.1.tar.gz --rootfs out/kde-rootfs.img --yes
 ```
 
 Enjoy your native KDE desktop!

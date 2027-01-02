@@ -21,6 +21,11 @@
 
 > 仓库不附带任何专有固件、内核模块、rootfs 镜像或二进制文件，这些需要你在本地按 [README_zh.md](../README_zh.md) 的构建步骤准备。
 
+> **免编译一键组装（`--prebuilt`）**：如果已获得纯开源预编译附件包（`.tar.gz`，内含 `prebuilt-manifest.json` 逐文件 SHA-256，绝不含任何厂商固件），把它放到 `out/prebuilt/`（解包目录）或 `out/bml-prebuilt-*.tar.gz`，也可以显式传入 `--prebuilt <目录或.tar.gz>`。当 `out/release.tar` 尚不存在时，`install.py` 会自动校验预编译包 SHA-256，并调用 `tools/release_builder/build_release_tar.py --verify-double-build` 在本地生成 `out/release.tar` 与 `out/release-manifest.json`（同时自动发现其中的 `python-runtime`），Windows / macOS / Linux 无需交叉编译器和 WSL 即可完成组装；若哈希校验失败会立即 Fail-Closed 中止并给出中英文提示。
+>
+> 本地重新打包纯开源预编译组件：
+> `python3 tools/release_builder/pack_prebuilt_bundle.py --bridges-dir ./bridges/build --kernel-assets-dir ./out/kernel-assets --python-runtime-dir ./out/python-runtime --out ./out/bml-prebuilt-v0.5.1.tar.gz`
+
 ---
 
 ## 2. 双击一键安装（推荐）
@@ -90,6 +95,7 @@
 python install.py --doctor --lang zh
 python install.py --dry-run --json --report plan.json
 python install.py --apply --package out/release.tar --rootfs out/kde-rootfs.img --python-runtime out/python-runtime-aarch64.tar.gz --yes
+python install.py --apply --prebuilt out/bml-prebuilt-v0.5.1.tar.gz --rootfs out/kde-rootfs.img --yes
 ```
 
 祝你在原生 KDE 桌面上玩得开心！

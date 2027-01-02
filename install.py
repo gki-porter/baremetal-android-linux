@@ -21,18 +21,24 @@ performed.  Only Python 3.10+ standard library modules are used.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import locale
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 VERSION = "0.5.0"
 REPO_ROOT = Path(__file__).resolve().parent
 DEPLOYER = (REPO_ROOT / "devices" / "vivo-pad6-pro-sm8850"
             / "deploy-from-pc.py")
+BUILDER = (REPO_ROOT / "tools" / "release_builder"
+           / "build_release_tar.py")
+ORIGINAL_INIT = REPO_ROOT / "core" / "initrd" / "original-init"
 EXPECTED_MODELS = ("PA2671", "DPD2540")
 EXPECTED_KERNEL_PREFIX = "6.12.58"
 PYTHON_MIN = (3, 10)
@@ -44,6 +50,24 @@ PYTHON_RUNTIME_NAME = "python-runtime*.tar.*"
 PYTHON_RUNTIME_RE = re.compile(
     r"^python-runtime.*\.(?:tar\.gz|tar\.xz|tar\.bz2|tar\.zst|tgz|txz|tar)$",
     re.IGNORECASE,
+)
+PREBUILT_PREFIX = "bml-prebuilt"
+PREBUILT_MANIFEST_NAME = "prebuilt-manifest.json"
+PREBUILT_COMPONENT_SUBDIRS = ("bridges", "kernel-assets", "python-runtime")
+PREBUILT_ARCHIVE_RE = re.compile(
+    r"^bml-prebuilt-.*\.(?:tar\.gz|tgz)$", re.IGNORECASE)
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+PREBUILT_FORBIDDEN_SUFFIXES = (".mbn", ".mdt", ".qcn")
+PREBUILT_FORBIDDEN_PATH_MARKERS = (
+    "vendor/firmware",
+    "firmware/",
+    "firmware_manifest",
+    "firmware-manifest",
+    "firmwaremanifest",
+)
+PYTHON_INTERPRETER_CANDIDATES = (
+    "bin/python3", "bin/python", "python3", "python",
+    "usr/bin/python3", "usr/bin/python",
 )
 PROBE_COMMAND = (
     "echo MODEL=$(getprop ro.product.model);"
@@ -300,6 +324,356 @@ def discover_artifacts(base: Path | None = None) -> dict:
     return artifacts
 
 
+class PrebuiltError(RuntimeError):
+    def __init__(self, code: str, detail: str = ""):
+        self.code = code
+        self.detail = detail
+        super().__init__(code + (": " + detail if detail else ""))
+
+
+def _prebuilt_error_message(exc: PrebuiltError) -> str:
+    labels = {
+        "missing": (
+            "预编译包不存在",
+            "Prebuilt bundle not found"),
+        "manifest_missing": (
+            "预编译包缺少 prebuilt-manifest.json",
+            "Prebuilt bundle is missing prebuilt-manifest.json"),
+        "manifest_invalid": (
+            "预编译包 prebuilt-manifest.json 无效",
+            "Prebuilt bundle prebuilt-manifest.json is invalid"),
+        "hash_mismatch": (
+            "预编译包 SHA-256 哈希校验失败（文件被篡改或已损坏）",
+            "Prebuilt bundle SHA-256 hash verification failed "
+            "(tampered or corrupted)"),
+        "missing_file": (
+            "预编译包缺少 manifest 中声明的文件",
+            "Prebuilt bundle is missing a file listed in the manifest"),
+        "unexpected_file": (
+            "预编译包包含 manifest 未声明的文件",
+            "Prebuilt bundle contains a file not listed in the manifest"),
+        "forbidden_content": (
+            "预编译包包含禁止的专有厂商固件",
+            "Prebuilt bundle contains forbidden proprietary vendor firmware"),
+        "bad_archive": (
+            "预编译压缩包损坏或包含不安全的成员",
+            "Prebuilt archive is corrupted or contains unsafe members"),
+        "python_runtime_missing": (
+            "预编译包中未找到可用的 python-runtime 解释器",
+            "No usable python-runtime interpreter found in the prebuilt "
+            "bundle"),
+        "build_failed": (
+            "调用 build_release_tar.py 本地组装 release.tar 失败",
+            "Local release.tar assembly via build_release_tar.py failed"),
+        "release_missing": (
+            "本地组装后未生成 release.tar 或 release-manifest.json",
+            "Local assembly did not produce release.tar and "
+            "release-manifest.json"),
+    }
+    zh, en = labels.get(
+        exc.code,
+        ("预编译包处理失败", "Prebuilt bundle processing failed"))
+    detail = (" [" + exc.detail + "]") if exc.detail else ""
+    return (
+        f"{zh}{detail}，已安全中止：未构建或向设备写入任何内容。 / "
+        f"{en}{detail}; aborted safely with no build or device writes."
+    )
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1048576), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _prebuilt_forbidden_reason(rel: str) -> str | None:
+    text = rel.replace("\\", "/").strip("/").lower()
+    base = text.rsplit("/", 1)[-1]
+    if any(base.endswith(suffix)
+           for suffix in PREBUILT_FORBIDDEN_SUFFIXES):
+        return "forbidden_firmware_extension"
+    if re.search(r"\.b\d{2}$", base):
+        return "forbidden_firmware_b_extension"
+    for marker in PREBUILT_FORBIDDEN_PATH_MARKERS:
+        if marker in text:
+            return "forbidden_vendor_firmware_path"
+    return None
+
+
+def _validate_prebuilt_rel(rel: str) -> None:
+    if (not isinstance(rel, str) or not rel or rel.startswith("/")
+            or "\\" in rel):
+        raise PrebuiltError("manifest_invalid", "member_path")
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise PrebuiltError("manifest_invalid", "member_path")
+    if parts[0] not in PREBUILT_COMPONENT_SUBDIRS:
+        raise PrebuiltError("manifest_invalid", "component:" + parts[0])
+    reason = _prebuilt_forbidden_reason(rel)
+    if reason is not None:
+        raise PrebuiltError("forbidden_content", rel + ":" + reason)
+
+
+def _read_prebuilt_manifest(root: Path
+                            ) -> tuple[dict, bytes, dict[str, str],
+                                       dict[str, int] | None]:
+    manifest_path = Path(root) / PREBUILT_MANIFEST_NAME
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        raise PrebuiltError("manifest_missing", PREBUILT_MANIFEST_NAME)
+    try:
+        raw = manifest_path.read_bytes()
+    except OSError as exc:
+        raise PrebuiltError(
+            "manifest_invalid", type(exc).__name__) from None
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise PrebuiltError("manifest_invalid", "json") from None
+    if (not isinstance(doc, dict) or doc.get("schema") != 1
+            or doc.get("kind") != "bml-prebuilt-bundle"):
+        raise PrebuiltError("manifest_invalid", "schema")
+    files = doc.get("files")
+    if not isinstance(files, dict) or not files:
+        raise PrebuiltError("manifest_invalid", "files")
+    validated: dict[str, str] = {}
+    for rel, digest in files.items():
+        _validate_prebuilt_rel(rel)
+        if not isinstance(digest, str) or not HEX64_RE.match(digest):
+            raise PrebuiltError("manifest_invalid", "sha256:" + str(rel))
+        validated[rel] = digest.lower()
+    sizes = doc.get("sizes")
+    validated_sizes = None
+    if sizes is not None:
+        if not isinstance(sizes, dict) or set(sizes) != set(files):
+            raise PrebuiltError("manifest_invalid", "sizes")
+        validated_sizes = {}
+        for rel, size in sizes.items():
+            if type(size) is not int or size < 0:
+                raise PrebuiltError("manifest_invalid", "sizes:" + rel)
+            validated_sizes[rel] = size
+    for subdir in PREBUILT_COMPONENT_SUBDIRS:
+        if not any(rel.startswith(subdir + "/") for rel in validated):
+            raise PrebuiltError(
+                "manifest_invalid", "component:" + subdir)
+    return doc, raw, validated, validated_sizes
+
+
+def _verify_prebuilt_tree(root: Path, manifest_files: dict[str, str],
+                          manifest_sizes: dict[str, int] | None) -> None:
+    root = Path(root)
+    if not root.is_dir():
+        raise PrebuiltError("manifest_invalid", "root_not_directory")
+    actual: dict[str, Path] = {}
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if rel == PREBUILT_MANIFEST_NAME:
+            continue
+        if path.is_symlink():
+            raise PrebuiltError("unexpected_file", rel + ":symlink")
+        reason = _prebuilt_forbidden_reason(rel)
+        if reason is not None:
+            raise PrebuiltError("forbidden_content", rel + ":" + reason)
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            raise PrebuiltError("unexpected_file", rel + ":not_regular")
+        if rel not in manifest_files:
+            raise PrebuiltError("unexpected_file", rel)
+        actual[rel] = path
+    missing = sorted(set(manifest_files) - set(actual))
+    if missing:
+        raise PrebuiltError("missing_file", missing[0])
+    for rel, expected in sorted(manifest_files.items()):
+        path = actual[rel]
+        if (manifest_sizes is not None
+                and path.stat().st_size != manifest_sizes[rel]):
+            raise PrebuiltError("hash_mismatch", rel + ":size")
+        if _sha256_file(path) != expected:
+            raise PrebuiltError("hash_mismatch", rel)
+
+
+def _prebuilt_archive_member_rel(name: str) -> str:
+    if "\\" in name or name.startswith("/"):
+        raise PrebuiltError("bad_archive", name)
+    parts = [part for part in name.split("/") if part not in ("", ".")]
+    if not parts or any(part == ".." for part in parts):
+        raise PrebuiltError("bad_archive", name)
+    if parts[0] != PREBUILT_PREFIX:
+        raise PrebuiltError("bad_archive", name)
+    rel = "/".join(parts[1:])
+    if rel and rel != PREBUILT_MANIFEST_NAME:
+        _validate_prebuilt_rel(rel)
+    return rel
+
+
+def _extract_prebuilt_archive(archive_path: Path, work_dir: Path) -> None:
+    try:
+        archive = tarfile.open(str(archive_path), "r:gz")
+    except (tarfile.TarError, OSError, EOFError):
+        raise PrebuiltError("bad_archive", "not_tar_gz") from None
+    try:
+        if work_dir.exists():
+            shutil.rmtree(work_dir)
+        work_dir.mkdir(parents=True, exist_ok=False)
+        seen: set[str] = set()
+        with archive:
+            for member in archive.getmembers():
+                rel = _prebuilt_archive_member_rel(member.name)
+                if member.isdir():
+                    continue
+                if (member.issym() or member.islnk()
+                        or not member.isreg()):
+                    raise PrebuiltError("bad_archive", member.name)
+                if not rel:
+                    raise PrebuiltError("bad_archive", member.name)
+                if rel in seen:
+                    raise PrebuiltError(
+                        "bad_archive", "duplicate:" + rel)
+                seen.add(rel)
+                target = work_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                extracted = archive.extractfile(member)
+                if extracted is None:
+                    raise PrebuiltError("bad_archive", member.name)
+                target.write_bytes(extracted.read())
+    except (OSError, tarfile.TarError) as exc:
+        raise PrebuiltError("bad_archive", type(exc).__name__) from None
+
+
+def verify_prebuilt(path: Path) -> dict:
+    """Fail-closed verification of a prebuilt bundle directory or archive."""
+    path = Path(path)
+    if path.is_dir():
+        root = path
+        if (not (root / PREBUILT_MANIFEST_NAME).is_file()
+                and (root / PREBUILT_PREFIX
+                     / PREBUILT_MANIFEST_NAME).is_file()):
+            root = root / PREBUILT_PREFIX
+        _doc, raw, files, sizes = _read_prebuilt_manifest(root)
+        _verify_prebuilt_tree(root, files, sizes)
+        kind = "directory"
+        archive_sha = None
+    elif path.is_file():
+        work_dir = Path.cwd() / "out" / ".bml-prebuilt-unpacked"
+        _extract_prebuilt_archive(path, work_dir)
+        _doc, raw, files, sizes = _read_prebuilt_manifest(work_dir)
+        _verify_prebuilt_tree(work_dir, files, sizes)
+        root = work_dir
+        kind = "archive"
+        archive_sha = _sha256_file(path)
+    else:
+        raise PrebuiltError("missing", str(path))
+    return {
+        "path": path,
+        "kind": kind,
+        "root": root,
+        "sha256": archive_sha,
+        "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+        "files_count": len(files),
+        "bridges_dir": root / "bridges",
+        "kernel_assets_dir": root / "kernel-assets",
+        "python_runtime_dir": root / "python-runtime",
+    }
+
+
+def discover_prebuilt(base: Path | None = None) -> Path | None:
+    roots = _candidate_roots(base)
+    for root in roots:
+        candidate = root / "prebuilt"
+        if candidate.exists():
+            return candidate
+    for root in roots:
+        try:
+            entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if (entry.is_file()
+                    and PREBUILT_ARCHIVE_RE.match(entry.name)):
+                return entry
+    return None
+
+
+def _find_prebuilt_python_binary(runtime_dir: Path) -> Path | None:
+    for rel in PYTHON_INTERPRETER_CANDIDATES:
+        candidate = runtime_dir / rel
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+    for path in sorted(runtime_dir.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        if re.match(r"^python(?:3(?:\.\d+)?)?$", path.name.lower()):
+            return path
+    return None
+
+
+def assemble_release_from_prebuilt(info: dict) -> dict:
+    """Build out/release.tar + out/release-manifest.json + python runtime."""
+    out_dir = Path.cwd() / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    release_path = out_dir / "release.tar"
+    manifest_path = out_dir / "release-manifest.json"
+    python_bin = _find_prebuilt_python_binary(info["python_runtime_dir"])
+    if python_bin is None:
+        raise PrebuiltError(
+            "python_runtime_missing", "python-runtime")
+    cmd = [
+        sys.executable, str(BUILDER),
+        "--out", str(release_path),
+        "--repo-root", str(REPO_ROOT),
+        "--python-bin", str(python_bin),
+        "--bridges-dir", str(info["bridges_dir"]),
+        "--assets-dir", str(info["kernel_assets_dir"]),
+        "--generate-manifest", str(manifest_path),
+        "--verify-double-build",
+    ]
+    if ORIGINAL_INIT.is_file():
+        cmd.extend([
+            "--original-init", str(ORIGINAL_INIT),
+            "--require-original-init",
+        ])
+    rc, out, err = run_process(cmd, timeout=600)
+    if rc != 0:
+        for leftover in (release_path, manifest_path):
+            try:
+                if leftover.is_file():
+                    leftover.unlink()
+            except OSError:
+                pass
+        lines = [line for line in (err or out or "").splitlines()
+                 if line.strip()]
+        tail = lines[-1][:200] if lines else f"rc={rc}"
+        raise PrebuiltError("build_failed", tail)
+    if not release_path.is_file() or not manifest_path.is_file():
+        raise PrebuiltError(
+            "release_missing", "release.tar/release-manifest.json")
+    return {
+        "release": release_path,
+        "manifest": manifest_path,
+        "python_bin": python_bin,
+    }
+
+
+def summarize_prebuilt(info: dict | None) -> dict | None:
+    if not info:
+        return None
+    return {
+        "found": True,
+        "path": display_path(Path(info["path"])),
+        "kind": info["kind"],
+        "verified": True,
+        "files_count": info["files_count"],
+        "sha256": info["sha256"],
+        "manifest_sha256": info["manifest_sha256"],
+        "assembled": bool(info.get("assembled")),
+        "release": info.get("release"),
+        "release_manifest": info.get("release_manifest"),
+        "python_runtime": display_path(Path(info["python_runtime_dir"])),
+    }
+
+
 def resolve_artifacts(args: argparse.Namespace) -> dict:
     discovered = discover_artifacts()
     explicit_paths = {
@@ -398,6 +772,7 @@ def run_doctor(selected_serial: str | None, lang: str,
                artifacts: dict) -> tuple[dict, set[str]]:
     checks: list[dict] = []
     secrets: set[str] = set()
+    bound_serial: str | None = None
     if selected_serial:
         secrets.add(selected_serial)
     device_info = None
@@ -437,7 +812,7 @@ def run_doctor(selected_serial: str | None, lang: str,
         checks.append(artifact_check(artifacts, lang))
         blockers = [item["id"] for item in checks if item["status"] == "fail"]
         return ({"ok": not blockers, "checks": checks, "blockers": blockers,
-                 "device": None}, secrets)
+                 "device": None, "selected_serial": bound_serial}, secrets)
 
     first_line = next(
         (line.strip() for line in out.splitlines() if line.strip()), "adb")
@@ -457,7 +832,7 @@ def run_doctor(selected_serial: str | None, lang: str,
         checks.append(artifact_check(artifacts, lang))
         blockers = [item["id"] for item in checks if item["status"] == "fail"]
         return ({"ok": not blockers, "checks": checks, "blockers": blockers,
-                 "device": None}, secrets)
+                 "device": None, "selected_serial": bound_serial}, secrets)
 
     devices = parse_adb_devices(out)
     for device in devices:
@@ -509,6 +884,7 @@ def run_doctor(selected_serial: str | None, lang: str,
     if target is not None:
         state = target["state"]
         if state == "device":
+            bound_serial = target["serial"]
             detail = tr(lang, "已连接 1 台已授权设备 (state=device)",
                         "Connected authorized device (state=device)")
             checks.append(_make_check(
@@ -554,7 +930,7 @@ def run_doctor(selected_serial: str | None, lang: str,
         checks.append(artifact_check(artifacts, lang))
         blockers = [item["id"] for item in checks if item["status"] == "fail"]
         return ({"ok": not blockers, "checks": checks, "blockers": blockers,
-                 "device": None}, secrets)
+                 "device": None, "selected_serial": bound_serial}, secrets)
 
     escaped = PROBE_COMMAND.replace("'", "'\\''")
     rc, out, err = run_adb_command(
@@ -594,7 +970,7 @@ def run_doctor(selected_serial: str | None, lang: str,
         checks.append(artifact_check(artifacts, lang))
         blockers = [item["id"] for item in checks if item["status"] == "fail"]
         return ({"ok": not blockers, "checks": checks, "blockers": blockers,
-                 "device": None}, secrets)
+                 "device": None, "selected_serial": bound_serial}, secrets)
 
     checks.append(_make_check(
         "su_root", "pass", tr(lang, "uid=0（su -W shell 正常）",
@@ -676,7 +1052,7 @@ def run_doctor(selected_serial: str | None, lang: str,
     checks.append(artifact_check(artifacts, lang))
     blockers = [item["id"] for item in checks if item["status"] == "fail"]
     return ({"ok": not blockers, "checks": checks, "blockers": blockers,
-             "device": device_info}, secrets)
+             "device": device_info, "selected_serial": bound_serial}, secrets)
 
 
 def collect_apply_blockers(doctor: dict, artifacts: dict,
@@ -820,7 +1196,7 @@ def render_plan_summary(summary: dict, lang: str) -> str:
 
 
 def build_deployer_args(args: argparse.Namespace, artifacts: dict,
-                        dry_run: bool) -> list[str]:
+                        dry_run: bool, serial: str | None = None) -> list[str]:
     deploy_args: list[str] = []
     if dry_run:
         deploy_args.append("--dry-run")
@@ -832,8 +1208,9 @@ def build_deployer_args(args: argparse.Namespace, artifacts: dict,
             deploy_args.extend([flag, artifacts[kind]["abs_path"]])
     if artifacts["package"]["found"] and not getattr(args, "no_init_m3", False):
         deploy_args.append("--init-m3")
-    if args.serial:
-        deploy_args.extend(["--serial", args.serial])
+    effective_serial = serial if serial is not None else args.serial
+    if effective_serial:
+        deploy_args.extend(["--serial", effective_serial])
     if args.yes:
         deploy_args.append("--yes")
     return deploy_args
@@ -881,8 +1258,10 @@ def _elapsed_error_report(report: dict, secrets: set[str],
 
 
 def apply_deploy(args: argparse.Namespace, artifacts: dict, report: dict,
-                 secrets: set[str], lang: str, emit) -> int:
-    deploy_args = build_deployer_args(args, artifacts, dry_run=False)
+                 secrets: set[str], lang: str, emit,
+                 serial: str | None = None) -> int:
+    deploy_args = build_deployer_args(
+        args, artifacts, dry_run=False, serial=serial)
     rc, out, err = run_deployer(deploy_args)
     safe_out = _clean_deploy_stream(out, secrets)
     safe_err = _clean_deploy_stream(err, secrets)
@@ -932,12 +1311,62 @@ def execute(args: argparse.Namespace, mode: str, lang: str, emit,
         "plan_summary": None,
         "deploy": None,
         "interactive": None,
+        "prebuilt": None,
         "redaction": {"serials_redacted": True},
     }
     artifacts = resolve_artifacts(args)
+    prebuilt_path: Path | None = None
+    prebuilt_info: dict | None = None
+    prebuilt_error: PrebuiltError | None = None
+    explicit_prebuilt = getattr(args, "prebuilt", None)
+    if explicit_prebuilt:
+        candidate = Path(explicit_prebuilt).expanduser()
+        prebuilt_path = candidate
+        if not candidate.exists():
+            prebuilt_error = PrebuiltError("missing", str(candidate))
+    else:
+        prebuilt_path = discover_prebuilt()
+    if prebuilt_path is not None and prebuilt_error is None:
+        try:
+            prebuilt_info = verify_prebuilt(prebuilt_path)
+            if (not artifacts["package"]["found"]
+                    and not getattr(args, "package", None)):
+                assembly = assemble_release_from_prebuilt(prebuilt_info)
+                artifacts["package"] = _artifact_entry(
+                    "package", assembly["release"])
+                prebuilt_info["assembled"] = True
+                prebuilt_info["release"] = display_path(
+                    assembly["release"])
+                prebuilt_info["release_manifest"] = display_path(
+                    assembly["manifest"])
+            else:
+                prebuilt_info["assembled"] = False
+            if not artifacts["python_runtime"]["found"]:
+                artifacts["python_runtime"] = _artifact_entry(
+                    "python_runtime", prebuilt_info["python_runtime_dir"])
+        except PrebuiltError as exc:
+            prebuilt_error = exc
+    if prebuilt_error is not None:
+        message = _prebuilt_error_message(prebuilt_error)
+        report["artifacts"] = summarize_artifacts(artifacts)
+        report["prebuilt"] = {
+            "found": True,
+            "path": (display_path(prebuilt_path)
+                     if prebuilt_path is not None else None),
+            "verified": False,
+            "error": prebuilt_error.code,
+            "detail": prebuilt_error.detail,
+        }
+        _elapsed_error_report(report, secrets, message)
+        report["device_actions"] = 0
+        emit("ERROR: " + message)
+        return 1, report
     report["artifacts"] = summarize_artifacts(artifacts)
+    report["prebuilt"] = summarize_prebuilt(prebuilt_info)
     doctor, found_secrets = run_doctor(args.serial, lang, artifacts)
     secrets.update(found_secrets)
+    selected_serial = (
+        doctor.pop("selected_serial", None) or args.serial)
     report["checks"] = doctor["checks"]
     report["blockers"] = list(doctor["blockers"])
     report["device"] = doctor["device"]
@@ -966,7 +1395,8 @@ def execute(args: argparse.Namespace, mode: str, lang: str, emit,
             _elapsed_error_report(report, secrets, message)
             emit("ERROR: " + message)
             return 2, report
-        deploy_args = build_deployer_args(args, artifacts, dry_run=True)
+        deploy_args = build_deployer_args(
+            args, artifacts, dry_run=True, serial=selected_serial)
         rc, out, err = run_deployer(deploy_args)
         plan, error = _parse_plan_output(out, err, rc, secrets, lang)
         if plan is None:
@@ -994,7 +1424,9 @@ def execute(args: argparse.Namespace, mode: str, lang: str, emit,
             report["apply_blockers"] = blockers
             emit(render_blockers(blockers, lang))
             return 1, report
-        rc = apply_deploy(args, artifacts, report, secrets, lang, emit)
+        rc = apply_deploy(
+            args, artifacts, report, secrets, lang, emit,
+            serial=selected_serial)
         return rc, report
 
     # Interactive wizard used by install.bat / install.sh.
@@ -1006,7 +1438,8 @@ def execute(args: argparse.Namespace, mode: str, lang: str, emit,
         report["interactive"] = {"confirmed": False, "aborted": True}
         emit(render_blockers(blockers, lang))
         return 1, report
-    deploy_args = build_deployer_args(args, artifacts, dry_run=True)
+    deploy_args = build_deployer_args(
+        args, artifacts, dry_run=True, serial=selected_serial)
     rc, out, err = run_deployer(deploy_args)
     plan, error = _parse_plan_output(out, err, rc, secrets, lang)
     if plan is None:
@@ -1053,7 +1486,9 @@ def execute(args: argparse.Namespace, mode: str, lang: str, emit,
     report["interactive"] = {"confirmed": True, "aborted": False}
     emit(tr(lang, "已收到 YES，开始执行部署...",
             "YES received; starting deployment..."))
-    rc = apply_deploy(args, artifacts, report, secrets, lang, emit)
+    rc = apply_deploy(
+        args, artifacts, report, secrets, lang, emit,
+        serial=selected_serial)
     return rc, report
 
 
@@ -1112,6 +1547,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--python-runtime", default=None,
                         help="local ARM64 Python runtime archive/directory "
                              "(auto-discovered if omitted)")
+    parser.add_argument("--prebuilt", default=None, metavar="PATH",
+                        help="open-source prebuilt bundle directory or "
+                             ".tar.gz archive with prebuilt-manifest.json "
+                             "(auto-discovered from out/prebuilt/ or "
+                             "out/bml-prebuilt-*.tar.gz if omitted); used to "
+                             "build out/release.tar locally without a cross "
+                             "compiler or WSL")
     parser.add_argument("--serial", default=None,
                         help="target ADB serial when multiple devices are "
                              "connected (never printed or written to report)")
