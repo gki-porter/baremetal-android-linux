@@ -2,6 +2,12 @@
 
 [English](ROADMAP.md) | [简体中文](ROADMAP_zh.md)
 
+## Shipped (`v0.5.0`) — Beginner One-Click Deployment
+- [x] **Cross-Platform One-Click Installer**: `install.py` (`--doctor`, default zero-write dry-run, fail-closed `--apply`, `--interactive` wizard, `--lang zh|en`, `--json`, redacted `--report`), plus `install.bat` and `install.sh`.
+- [x] **Beginner Documentation**: `docs/BEGINNER_GUIDE.md` / `docs/BEGINNER_GUIDE_zh.md` (5-minute guide and common-error self-rescue table) and `docs/releases/RELEASE_NOTES_v0.5.0.md`.
+- [x] **Phase 2B Safety Hardening**: remaining P0 mount/identity blockers resolved, TOCTOU re-validation added, `_SYNC_NAMES` removed and zero Python static warnings.
+- [x] **Long-Idle Wake & Safe Return**: `s2idle` suspend/wake including long-duration wake verified; Stock return and emergency power-key recovery documented for beginners.
+
 ## Near-Term (`v0.2.0`) — Daily-Driver Stability & Polish
 - [ ] **Live Soak Verification of `FIX738` Improvements**: 20-minute sustained heavy multi-app stress test, repeated sleep/wake cycles (verifying unified `CLOCK_MONOTONIC` power key), and unplugged No-PC clean auto-return to Android.
 - [ ] **Pure Production Launch Path**: Isolate and eliminate the remaining dependency on `--diag-obs` for 100% standalone unplugged boot.

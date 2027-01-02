@@ -2,6 +2,12 @@
 
 [English](ROADMAP.md) | [简体中文](ROADMAP_zh.md)
 
+## 已交付（`v0.5.0`）—— 小白一键部署版
+- [x] **跨平台一键安装器**：`install.py`（`--doctor` 体检、默认零写入演练、Fail-Closed `--apply`、`--interactive` 向导、`--lang zh|en`、`--json`、脱敏 `--report`），以及 `install.bat` 与 `install.sh`。
+- [x] **小白文档**：`docs/BEGINNER_GUIDE_zh.md` / `docs/BEGINNER_GUIDE.md`（5 分钟指南与常见 6 大报错自救表）及 `docs/releases/RELEASE_NOTES_v0.5.0.md`。
+- [x] **Phase 2B 安全加固**：收口剩余 P0 挂载/身份阻断项、补齐 TOCTOU 复核、移除 `_SYNC_NAMES` 并实现 Python 零静态告警。
+- [x] **长时休眠唤醒与安全返航**：完成 `s2idle` 休眠唤醒与长时唤醒验证，并向小白文档化原厂返航与电源键应急恢复流程。
+
 ## 近期目标（`v0.2.0`）—— 日常主力机级稳定性收口
 - [ ] **完成 `FIX738` 实机长测与 20 分钟压测**：验证多开重负载稳定性、连续多次息屏唤醒（统一 `CLOCK_MONOTONIC` 电源键）与拔线 No-PC 一键安全返回安卓。
 - [ ] **彻底打通纯生产起跳路径**：剥离对 `--diag-obs` 的依赖，实现极简、纯净的拔线本地启动。

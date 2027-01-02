@@ -68,12 +68,12 @@ BareMetal Android Linux 是一个面向锁 Bootloader Android GKI 设备的内�
 | 触控与主动笔 | 独立 AArch64 桥接程序（`vts_thp_uinput`）mmap Novatek NT36536 60×40 原始电容矩阵，5×5 亚像素质心 120 FPS 注入 `/dev/uinput`，含 modeset 后 TDDI SRAM 重载；主动笔 `EVIOCSABS` 分辨率修复（`139 units/mm`）。注：当前公开 C 源码仅通过 `ABS_MT_SLOT 0` 上报单指触控，多指跟踪列入路线图 | 触控：L4（单指）<br>主动笔：L2 |
 | 音频 | 原厂 `ADSP` + `pd-mapper` + `SPF/APM` + `AGM` + 6 颗 NXP TFA986x SmartPA 扬声器 + WCD939x 双麦采集，桥接至 PipeWire / WirePlumber | 扬声器：L4<br>双麦：L3 |
 | Wi-Fi 与蓝牙 | 原厂 WCN7750 Wi-Fi；8 Mbaud 蓝牙 UART（`bt_8m_linux_attach`），已测蓝牙键鼠 HID 与 A2DP 耳机 | L4 |
-| 传感器、温控与电源 | Hexagon FastRPC（`hexagonrpcd`）D3 光感与加速度计；35 冷却设备 / 82 热区 / 6 路 BCL 中断 / 8 路 GPU fault 遥测；`SAFE_DYNAMIC`（2.496/3.13 GHz，726 MHz GPU）<-> `THERMAL_COOL`（CPU 75°C / GPU 65°C 降档，82°C 预警，93°C 临界返航，电池 55°C 保护）；实测 `s2idle` 唤醒（244 ms PMIC 唤醒）；`FIX738` 统一 `CLOCK_MONOTONIC` 电源键与手动返航清理待实机长测 | 温控/传感：L3/L4<br>`FIX738` 电源/返航：L1 |
+| 传感器、温控与电源 | Hexagon FastRPC（`hexagonrpcd`）D3 光感与加速度计；35 冷却设备 / 82 热区 / 6 路 BCL 中断 / 8 路 GPU fault 遥测；`SAFE_DYNAMIC`（2.496/3.13 GHz，726 MHz GPU）<-> `THERMAL_COOL`（CPU 75°C / GPU 65°C 降档，82°C 预警，93°C 临界返航，电池 55°C 保护）；实测 `s2idle` 休眠唤醒与长时唤醒（244 ms PMIC 唤醒）；`FIX738` 统一 `CLOCK_MONOTONIC` 电源键与手动返航清理待实机长测 | 温控/传感：L3/L4<br>`FIX738` 电源/返航：L1 |
 | 桌面并发实战 | KDE Plasma 6.8.3，Maliit + Fcitx5 + Rime；运行过 Chromium、Antigravity IDE、Codex、微信、飞书、FlClash；604 秒五应用阶梯并发测试达 35 进程（保持约 464 秒），0 重启、0 SSH 掉线、0 OOM，KWin RSS 稳定在约 78.7 MiB | L3 / L4 |
 
 ## 已知限制与复现边界
 
-1. **尚无第三方独立复现**：上述 L2–L4 结果均仅在作者本人的单台 vivo Pad6 Pro（`DPD2540_A_16.0.13.3.W10`）上验证；标注为 L1 的 `FIX738` 电源键/返航改动尚未完成实机长测。
+1. **尚无第三方独立复现**：上述 L2–L4 结果均仅在作者本人的单台 vivo Pad6 Pro（`DPD2540_A_16.0.13.3.W10`）上验证；标注为 L1 的 `FIX738` 电源键/返航改动尚未完成实机长测。`v0.5.0` 小白一键安装器（`install.py` / `install.bat` / `install.sh`）属于宿主侧 L1（离线 mock ADB 单测），实际设备操作仍委托给 `deploy-from-pc.py`，不绕过任何原厂安全不变量。
 2. **需要用户本地准备的前置资产（仓库不分发）**：
    - 原厂安卓下已有的临时或运行时 `su` 权限（不提供提权或解锁工具）。
    - 从用户自己设备本机只读提取的原厂固件与模块（`tools/blob_extractor/extract_device_blobs.sh`）。
@@ -92,12 +92,26 @@ BareMetal Android Linux 是一个面向锁 Bootloader Android GKI 设备的内�
 - `devices/vivo-pad6-pro-sm8850/`：参考机型 `device.yaml`、脱敏 No-PC 运行时（`runtime/`）、`boot-linux.sh` 与 `deploy-from-pc.py`。
 - `devices/_template-qcom-gki/`：面向其他高通 GKI 6.x 设备的移植模板。
 - `tools/`：本地 `release.tar` + `release-manifest.json` 打包器、M3 元数据初始化工具、KDE 根文件系统构建脚本、只读固件提取脚本、OTA 校准器与 `pstore` 解码器。
+- `install.py` / `install.bat` / `install.sh`：`v0.5.0` 跨平台小白一键安装器（`--doctor` 体检、默认零写入演练、Fail-Closed `--apply`、`--interactive` 向导、`--json` / 脱敏 `--report`）。
+- `docs/BEGINNER_GUIDE.md` / `docs/BEGINNER_GUIDE_zh.md`：小白 5 分钟图文文字指南。
 - `docs/evidence/`：脱敏实机运行日志（`vivo-health-check`、26/26 KDE 自动检查、返航后原厂绿锁不变量与异常兜底回执）。
-- `docs/releases/`：预览版发布记录（`v0.1.0-preview` 至 `v0.4.1-preview`）。
+- `docs/releases/`：版本发布记录（`v0.1.0-preview` 至 `v0.5.0`）。
 
 ## 快速上手
 
-### 1. 克隆并运行离线检查
+### 1. 小白一键安装（`v0.5.0` 推荐）
+
+> **`v0.5.0` 新增**：跨平台一键安装器，内置只读体检、零写入演练计划、Fail-Closed 部署与脱敏 JSON 报告。详见 [小白 5 分钟上手指南](docs/BEGINNER_GUIDE_zh.md)（另见 [English](docs/BEGINNER_GUIDE.md)）。
+
+- **Windows**：直接双击 `install.bat`（或运行 `python install.py --interactive`）。
+- **Linux / macOS**：运行 `./install.sh`。
+- **只读体检**：`python3 install.py --doctor`（支持 `--lang zh|en`、`--json`、`--report report.json`）。
+- **只读演练**：`python3 install.py --dry-run`（默认模式，绝不写入设备）。
+- **体检通过后部署**：`python3 install.py --apply`（自动发现 `out/release.tar`、`out/kde-rootfs.img`、`out/python-runtime*.tar.*`）。
+
+安装器只复用你已有的合法 ADB 与 `su`，不解锁、不刷写；在显式 `--apply` 或在向导中输入 `YES` 之前不会向平板写入任何文件。
+
+### 2. 克隆并运行离线检查
 
 ```bash
 git clone https://github.com/gki-porter/baremetal-android-linux.git
@@ -105,7 +119,7 @@ cd baremetal-android-linux
 python3 -m unittest discover -s tests -p "test_*.py"
 ```
 
-### 2. 本地构建与部署（vivo Pad6 Pro `PA2671` / `SM8850` / `DPD2540_A_16.0.13.3.W10` / `6.12.58`）
+### 3. 本地构建与部署（vivo Pad6 Pro `PA2671` / `SM8850` / `DPD2540_A_16.0.13.3.W10` / `6.12.58`）
 
 ```bash
 # 1. 交叉编译硬件桥接程序到 bridges/build/（Linux / ARM64 环境）
@@ -134,7 +148,7 @@ python3 devices/vivo-pad6-pro-sm8850/deploy-from-pc.py \
 
 `deploy-from-pc.py` 会先校验原厂不变量（`locked=1`、`Verified Boot: green`、`SELinux: Enforcing`、`panic_on_oops=1`），本机提取只读固件，通过 `/data/local/tmp` 暂存安装 `runtime/`、`vivo-nopc-boot` 与 `/sdcard/boot-linux.sh`，推送 `release.tar` 和 `kde-rootfs.img`，并在设备端 Python 3 运行时与本机 Stage C / M3 资产就绪后执行载体灌装与 `--stage-only` 四门禁校验。
 
-### 3. 安卓 OTA 校准或移植到其他 GKI 设备
+### 4. 安卓 OTA 校准或移植到其他 GKI 设备
 
 ```bash
 # 安卓系统 OTA 升级后重新校准
@@ -151,6 +165,7 @@ cp -r devices/_template-qcom-gki devices/<vendor>-<model>-<soc>
 
 | 主题 | English | 简体中文 |
 |---|---|---|
+| 小白 5 分钟上手指南（`v0.5.0`） | [docs/BEGINNER_GUIDE.md](docs/BEGINNER_GUIDE.md) | [docs/BEGINNER_GUIDE_zh.md](docs/BEGINNER_GUIDE_zh.md) |
 | 架构与安全设计 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | [docs/ARCHITECTURE_zh.md](docs/ARCHITECTURE_zh.md) |
 | 跨设备与 OTA 移植指南 | [docs/PORTING_GUIDE.md](docs/PORTING_GUIDE.md) | [docs/PORTING_GUIDE_zh.md](docs/PORTING_GUIDE_zh.md) |
 | 硬件支持矩阵 | [docs/HARDWARE_MATRIX.md](docs/HARDWARE_MATRIX.md) | [docs/HARDWARE_MATRIX_zh.md](docs/HARDWARE_MATRIX_zh.md) |
@@ -159,7 +174,7 @@ cp -r devices/_template-qcom-gki devices/<vendor>-<model>-<soc>
 | 硬件桥接源码（THP2 与 Quad-LM） | [bridges/README.md](bridges/README.md) | [bridges/README_zh.md](bridges/README_zh.md) |
 | KDE 根文件系统构建指南 | [tools/rootfs_builder/README.md](tools/rootfs_builder/README.md) | [tools/rootfs_builder/README_zh.md](tools/rootfs_builder/README_zh.md) |
 | 实机脱敏日志证据 | [docs/evidence/README.md](docs/evidence/README.md) | [docs/evidence/README.md](docs/evidence/README.md) |
-| 版本发布记录（v0.1.0 – v0.4.1） | [docs/releases/RELEASE_NOTES_v0.4.1-preview.md](docs/releases/RELEASE_NOTES_v0.4.1-preview.md) | [docs/releases/RELEASE_NOTES_v0.4.1-preview.md](docs/releases/RELEASE_NOTES_v0.4.1-preview.md) |
+| 版本发布记录（v0.1.0 – v0.5.0） | [docs/releases/RELEASE_NOTES_v0.5.0.md](docs/releases/RELEASE_NOTES_v0.5.0.md) | [docs/releases/RELEASE_NOTES_v0.5.0.md](docs/releases/RELEASE_NOTES_v0.5.0.md) |
 | 常见问题与已知限制 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | [docs/TROUBLESHOOTING_zh.md](docs/TROUBLESHOOTING_zh.md) |
 | 开发路线图 | [docs/ROADMAP.md](docs/ROADMAP.md) | [docs/ROADMAP_zh.md](docs/ROADMAP_zh.md) |
 | 贡献指南 | [CONTRIBUTING.md](CONTRIBUTING.md) | [CONTRIBUTING_zh.md](CONTRIBUTING_zh.md) |

@@ -68,12 +68,12 @@ Evidence levels: **L4** = human end-to-end verified on hardware, **L3** = hardwa
 | Touch & stylus | Freestanding AArch64 bridge (`vts_thp_uinput`) mmapping Novatek NT36536 60×40 raw capacitive matrix at 120 FPS with 5×5 sub-pixel centroids and post-modeset TDDI SRAM reload; stylus `EVIOCSABS` resolution fix (`139 units/mm`). Note: current public C bridge reports single-finger touch on `ABS_MT_SLOT 0`; multi-finger tracking is on the roadmap | Touch: L4 (single-finger)<br>Stylus: L2 |
 | Audio | Stock `ADSP` + `pd-mapper` + `SPF/APM` + `AGM` + 6x NXP TFA986x SmartPA speakers + WCD939x dual-mic capture bridged to PipeWire / WirePlumber | Speakers: L4<br>Dual-mic: L3 |
 | Wi-Fi & Bluetooth | Stock WCN7750 Wi-Fi; 8 Mbaud Bluetooth UART (`bt_8m_linux_attach`), Bluetooth keyboard/mouse HID, A2DP headphones | L4 |
-| Sensors, thermal & power | Hexagon FastRPC (`hexagonrpcd`) D3 ambient light and accelerometer; 35 cooling devices, 82 thermal zones, 6 BCL IRQs, 8 KGSL fault counters; `SAFE_DYNAMIC` (2.496/3.13 GHz, 726 MHz GPU) <-> `THERMAL_COOL` (75°C CPU / 65°C GPU step-down, 82°C warn, 93°C critical return, 55°C battery limit); `s2idle` wake tested (244 ms PMIC wake); `FIX738` unified `CLOCK_MONOTONIC` power-key and manual return teardown pending live soak | Thermal/sensors: L3/L4<br>`FIX738` power/return: L1 |
+| Sensors, thermal & power | Hexagon FastRPC (`hexagonrpcd`) D3 ambient light and accelerometer; 35 cooling devices, 82 thermal zones, 6 BCL IRQs, 8 KGSL fault counters; `SAFE_DYNAMIC` (2.496/3.13 GHz, 726 MHz GPU) <-> `THERMAL_COOL` (75°C CPU / 65°C GPU step-down, 82°C warn, 93°C critical return, 55°C battery limit); `s2idle` suspend/wake including long-duration wake tested (244 ms PMIC wake); `FIX738` unified `CLOCK_MONOTONIC` power-key and manual return teardown pending live soak | Thermal/sensors: L3/L4<br>`FIX738` power/return: L1 |
 | Desktop workload | KDE Plasma 6.8.3, Maliit + Fcitx5 + Rime; ran Chromium, Antigravity IDE, Codex, WeChat, Feishu, FlClash; 604 s 5-app staged concurrency run reached 35 processes (~464 s hold) with 0 reboots, 0 SSH drops, 0 OOM, KWin RSS ~78.7 MiB | L3 / L4 |
 
 ## Known Limits & Reproduction Boundaries
 
-1. **No third-party end-to-end reproduction yet**: Everything marked L2–L4 above was verified on the author's single vivo Pad6 Pro (`DPD2540_A_16.0.13.3.W10`). Items marked L1 (`FIX738` power-key / teardown changes) are not yet live-soak verified.
+1. **No third-party end-to-end reproduction yet**: Everything marked L2–L4 above was verified on the author's single vivo Pad6 Pro (`DPD2540_A_16.0.13.3.W10`). Items marked L1 (`FIX738` power-key / teardown changes) are not yet live-soak verified. The `v0.5.0` beginner installer (`install.py` / `install.bat` / `install.sh`) is host-side L1 (offline unit-tested with mocked ADB); it delegates all device operations to `deploy-from-pc.py` and does not bypass any Stock invariant.
 2. **User-supplied prerequisites not in this repo**:
    - Existing temporary or runtime `su` on stock Android (no exploit or BL unlock tool is provided).
    - Stock vendor blobs extracted locally from the user's own device (`tools/blob_extractor/extract_device_blobs.sh`).
@@ -92,12 +92,26 @@ Evidence levels: **L4** = human end-to-end verified on hardware, **L3** = hardwa
 - `devices/vivo-pad6-pro-sm8850/`: Reference `device.yaml`, sanitized No-PC runtime (`runtime/`), `boot-linux.sh`, and `deploy-from-pc.py`.
 - `devices/_template-qcom-gki/`: Starter template for porting to other Qualcomm GKI 6.x devices.
 - `tools/`: Local `release.tar` + `release-manifest.json` builder, M3 metadata initializer, KDE rootfs builder, read-only blob extractor, OTA calibrator, and `pstore` decoder.
+- `install.py` / `install.bat` / `install.sh`: `v0.5.0` cross-platform one-click beginner installer (`--doctor`, read-only default dry-run, fail-closed `--apply`, guided `--interactive` wizard, `--json` / redacted `--report`).
+- `docs/BEGINNER_GUIDE.md` / `docs/BEGINNER_GUIDE_zh.md`: 5-minute beginner guides.
 - `docs/evidence/`: Sanitized live logs (`vivo-health-check`, 26/26 KDE auto-checks, post-return stock invariants, and fail-closed recovery receipt).
-- `docs/releases/`: Preview release notes (`v0.1.0-preview` through `v0.4.1-preview`).
+- `docs/releases/`: Release notes (`v0.1.0-preview` through `v0.5.0`).
 
 ## Quick Start
 
-### 1. Clone and run offline checks
+### 1. One-Click Beginner Install (`v0.5.0`, Recommended)
+
+> **New in `v0.5.0`**: a cross-platform one-click installer with a read-only health check, zero-write dry-run plan, fail-closed deployment and redacted JSON report. Read the [5-Minute Beginner Guide](docs/BEGINNER_GUIDE.md) (also available in [简体中文](docs/BEGINNER_GUIDE_zh.md)).
+
+- **Windows**: double-click `install.bat` (or run `python install.py --interactive`).
+- **Linux / macOS**: run `./install.sh`.
+- **Read-only doctor**: `python3 install.py --doctor` (`--lang zh|en`, `--json`, `--report report.json`).
+- **Read-only plan**: `python3 install.py --dry-run` (the default mode; never writes to the device).
+- **Deploy after checks pass**: `python3 install.py --apply` (auto-discovers `out/release.tar`, `out/kde-rootfs.img`, `out/python-runtime*.tar.*`).
+
+The installer reuses your existing legitimate ADB + `su`, never unlocks or flashes, and requires an explicit `--apply` or typing `YES` in the wizard before writing anything to the tablet.
+
+### 2. Clone and run offline checks
 
 ```bash
 git clone https://github.com/gki-porter/baremetal-android-linux.git
@@ -105,7 +119,7 @@ cd baremetal-android-linux
 python3 -m unittest discover -s tests -p "test_*.py"
 ```
 
-### 2. Build locally and deploy (vivo Pad6 Pro `PA2671` / `SM8850` / `DPD2540_A_16.0.13.3.W10` / `6.12.58`)
+### 3. Build locally and deploy (vivo Pad6 Pro `PA2671` / `SM8850` / `DPD2540_A_16.0.13.3.W10` / `6.12.58`)
 
 ```bash
 # 1. Cross-compile hardware bridges into bridges/build/ (Linux/ARM64 host)
@@ -134,7 +148,7 @@ python3 devices/vivo-pad6-pro-sm8850/deploy-from-pc.py \
 
 `deploy-from-pc.py` checks stock invariants (`locked=1`, `Verified Boot: green`, `SELinux: Enforcing`, `panic_on_oops=1`), extracts read-only blobs locally, stages `runtime/` + `vivo-nopc-boot` + `/sdcard/boot-linux.sh` via `/data/local/tmp`, pushes `release.tar` and `kde-rootfs.img`, and runs carrier provisioning plus `--stage-only` 4-gate verification once the on-device Python 3 runtime and local Stage C / M3 assets are present.
 
-### 3. OTA re-calibration or porting to another GKI device
+### 4. OTA re-calibration or porting to another GKI device
 
 ```bash
 # Re-calibrate after an Android OTA update
@@ -151,6 +165,7 @@ See [docs/PORTING_GUIDE.md](docs/PORTING_GUIDE.md) for details.
 
 | Topic | English | 简体中文 |
 |---|---|---|
+| 5-Minute Beginner Guide (`v0.5.0`) | [docs/BEGINNER_GUIDE.md](docs/BEGINNER_GUIDE.md) | [docs/BEGINNER_GUIDE_zh.md](docs/BEGINNER_GUIDE_zh.md) |
 | Architecture & Safety | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | [docs/ARCHITECTURE_zh.md](docs/ARCHITECTURE_zh.md) |
 | Device & OTA Porting Guide | [docs/PORTING_GUIDE.md](docs/PORTING_GUIDE.md) | [docs/PORTING_GUIDE_zh.md](docs/PORTING_GUIDE_zh.md) |
 | Hardware Support Matrix | [docs/HARDWARE_MATRIX.md](docs/HARDWARE_MATRIX.md) | [docs/HARDWARE_MATRIX_zh.md](docs/HARDWARE_MATRIX_zh.md) |
@@ -159,7 +174,7 @@ See [docs/PORTING_GUIDE.md](docs/PORTING_GUIDE.md) for details.
 | Hardware Bridges (THP2 & Quad-LM) | [bridges/README.md](bridges/README.md) | [bridges/README_zh.md](bridges/README_zh.md) |
 | KDE Rootfs Builder | [tools/rootfs_builder/README.md](tools/rootfs_builder/README.md) | [tools/rootfs_builder/README_zh.md](tools/rootfs_builder/README_zh.md) |
 | Sanitized Live Evidence Logs | [docs/evidence/README.md](docs/evidence/README.md) | [docs/evidence/README.md](docs/evidence/README.md) |
-| Release Notes (v0.1.0 – v0.4.1) | [docs/releases/RELEASE_NOTES_v0.4.1-preview.md](docs/releases/RELEASE_NOTES_v0.4.1-preview.md) | [docs/releases/RELEASE_NOTES_v0.4.1-preview.md](docs/releases/RELEASE_NOTES_v0.4.1-preview.md) |
+| Release Notes (v0.1.0 – v0.5.0) | [docs/releases/RELEASE_NOTES_v0.5.0.md](docs/releases/RELEASE_NOTES_v0.5.0.md) | [docs/releases/RELEASE_NOTES_v0.5.0.md](docs/releases/RELEASE_NOTES_v0.5.0.md) |
 | Troubleshooting & Known Limits | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | [docs/TROUBLESHOOTING_zh.md](docs/TROUBLESHOOTING_zh.md) |
 | Roadmap | [docs/ROADMAP.md](docs/ROADMAP.md) | [docs/ROADMAP_zh.md](docs/ROADMAP_zh.md) |
 | Contributing | [CONTRIBUTING.md](CONTRIBUTING.md) | [CONTRIBUTING_zh.md](CONTRIBUTING_zh.md) |

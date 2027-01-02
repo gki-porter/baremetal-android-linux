@@ -2406,6 +2406,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="continue if Android OTA kernel differs")
     parser.add_argument("--dry-run", action="store_true",
                         help="print complete JSON plan without touching any device")
+    parser.add_argument("--yes", action="store_true",
+                        help="accepted for install.py compatibility; explicit "
+                             "non-dry-run execution is still required")
     return parser.parse_args(argv)
 
 
