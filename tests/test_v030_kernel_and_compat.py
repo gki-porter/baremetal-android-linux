@@ -476,7 +476,8 @@ class ManifestIntegrationTest(unittest.TestCase):
         import backend
         with tempfile.TemporaryDirectory() as temp_dir:
             temp = Path(temp_dir)
-            release, assets, manifest = self._make_release(temp)
+            release_info = self._make_release(temp)
+            assets, manifest = release_info[1], release_info[2]
             doc = json.loads(manifest.read_text(encoding="utf-8"))
             dtb = temp / "test.dtb"
             dtb.write_bytes(b"\xd0\x0d\xfe\xed" + b"\x00" * 60)

@@ -740,9 +740,3 @@ def _teardown_plan():
             "fail_soft_cleanup_always_attempts_safe_return": True,
         },
     }
-
-
-_ORIGINAL_FUNCTIONS = {
-    name: value for name, value in list(globals().items())
-    if not name.startswith("__")
-}

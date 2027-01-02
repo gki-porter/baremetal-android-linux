@@ -9,7 +9,9 @@ the Stage 1 initrd templates as `/m3-mount-existing.py`,
   read-only/dry-run unless `--execute` is supplied.
 - `m3-mount-existing.py` — verifies the ext4 superblock and idempotently
   mounts an existing dedicated mapping (default `/dev/mapper/m3_data_rw`) at
-  `/mnt/m3-persist`. It never formats a device and rejects raw
+  `/mnt/m3-persist`. It defaults to read-only dry-run; only an explicit
+  `--apply` performs the mount (the mount plan still reports target and
+  options in dry-run mode). It never formats a device and rejects raw
   `/dev/block/...` partition nodes including
   `/dev/block/by-name/userdata`.
 - `verify_readback.py` — read-only SHA-256 and byte-count verification for a

@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from ..profile import DeviceProfile, ProfileError, load_profile
+from ..profile import ProfileError, load_profile
 from . import gates, preflight, receipts
 from .sysio import LocalSystem
 

@@ -770,7 +770,6 @@ class DeployOneClickTest(unittest.TestCase):
             image = Path(temp_dir) / "kde-rootfs.img"
             image.write_bytes(b"BML-KDE-EXT4-FIXTURE" + b"\x55" * 4096)
             image_bytes = image.read_bytes()
-            expected_sha = hashlib.sha256(image.read_bytes()).hexdigest()
             rc, out, err = self.run_deploy(
                 ["--skip-blobs", "--rootfs", str(image)])
         self.assertEqual(rc, 0, err)

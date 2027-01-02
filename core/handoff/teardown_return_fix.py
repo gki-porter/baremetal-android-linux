@@ -7,7 +7,6 @@ timer values are configurable through ``configure_from_profile``.
 """
 from contextlib import contextmanager
 from pathlib import Path
-import errno
 import json
 import os
 import re

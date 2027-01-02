@@ -14,7 +14,6 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-import gates
 import preflight
 import receipts
 
@@ -592,8 +591,8 @@ class LocalStageCBackend(TransitionBackend):
 
     def _prepare_load_and_scan(self, report, module_path):
         def load_module():
-            rc, out, err = self.system.run(
-                ["insmod", str(module_path)], timeout=30)
+            rc = self.system.run(
+                ["insmod", str(module_path)], timeout=30)[0]
             _require(rc == 0, "stagec_insmod_failed")
             return rc
         self._step(report, "load", load_module)
@@ -645,7 +644,7 @@ class LocalStageCBackend(TransitionBackend):
     def _prepare_generate_content(self, report, tools_work, spans, regs,
                                   root_expected):
         def generate_content():
-            rc, out, err = self._run_py_tool(
+            rc = self._run_py_tool(
                 tools_work / "build_aux_content.py",
                 ["--kernel", spans["kernel"], "--initrd", spans["initrd"],
                  "--dtb", spans["dtb"], "--aux", spans["aux"],
@@ -673,7 +672,7 @@ class LocalStageCBackend(TransitionBackend):
         image_path = stagec_dir / "payload.bin"
 
         def splice():
-            rc, out, err = self._run_py_tool(
+            rc = self._run_py_tool(
                 tools_work / "make_payload_with_content.py",
                 ["--payload", str(paths["payload_path"]),
                  "--content", str(tools_work / "content" / "aux-content.bin"),
@@ -709,7 +708,7 @@ class LocalStageCBackend(TransitionBackend):
                                  regs, pins):
         def host_entry_emulation():
             out_path = Path(str(image_path)).parent / "entry-emulation-host.json"
-            rc, out, err = self._run_py_tool(
+            rc = self._run_py_tool(
                 tools_work / "emulate_entry_validation.py",
                 ["--payload", str(image_path), "--aux", spans["aux"],
                  "--mair", hex(regs["mair"]), "--tcr", hex(regs["tcr"]),
@@ -729,7 +728,7 @@ class LocalStageCBackend(TransitionBackend):
         self._step(report, "host-entry-emulation", host_entry_emulation)
 
         def host_control_emulation():
-            rc, out, err = self._run_py_tool(
+            rc = self._run_py_tool(
                 tools_work / "emulate_control_validation.py", [],
                 tools_work, timeout=300)
             _require(rc == 0, "stagec_host_control_emulation_failed")
@@ -808,7 +807,7 @@ class LocalStageCBackend(TransitionBackend):
                                    aux82_path, spans, regs, pins):
         def device_entry_emulation():
             out_path = Path(str(tools_work)).parent / "entry-emulation-device.json"
-            rc, out, err = self._run_py_tool(
+            rc = self._run_py_tool(
                 tools_work / "emulate_entry_validation.py",
                 ["--rawwith-base", str(aux84_path), "--aux", spans["aux"],
                  "--mair", hex(regs["mair"]), "--tcr", hex(regs["tcr"]),
@@ -824,7 +823,7 @@ class LocalStageCBackend(TransitionBackend):
         self._step(report, "device-entry-emulation", device_entry_emulation)
 
         def device_control_emulation():
-            rc, out, err = self._run_py_tool(
+            rc = self._run_py_tool(
                 tools_work / "emulate_control_validation.py",
                 ["--blob", str(aux82_path), "--aux", spans["aux"],
                  "--mair", hex(regs["mair"]), "--tcr", hex(regs["tcr"]),
@@ -1205,8 +1204,6 @@ class LocalStageCBackend(TransitionBackend):
         report["module_build"] = (
             "local-manifest" if pins["manifest"] is not None
             else "local-pinned")
-        success = False
-        returned_outcome = None
         try:
             state = self.read_prejump_state()
             self.assert_prejump_invariants(state)
@@ -1277,7 +1274,6 @@ class LocalStageCBackend(TransitionBackend):
             _require(st_parked.get("online") == "1"
                      and str(st_parked.get("state", "")).startswith("TABLES"),
                      "handoff_parked_state")
-            success = True
             report["native_transition"] = True
             report["native_jump_attempted"] = True
             report["jump_requested_epoch"] = int(self.wall_fn())
@@ -1346,7 +1342,6 @@ class LocalStageCBackend(TransitionBackend):
                 report["return_kind"] = kind
                 self._clean_recovery(report)
                 report["result"] = "returned-" + kind
-                returned_outcome = report["result"]
             elif outcome == "rebooted":
                 report["result"] = "rebooted"
             else:

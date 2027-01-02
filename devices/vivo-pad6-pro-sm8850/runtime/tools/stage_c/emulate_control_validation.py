@@ -146,7 +146,6 @@ def main(argv):
     seen_ops = 0
     desc_pa = u64(ctx, CTL['head'])
     check('head_equals_first_descriptor', desc_pa == u64(ctx, DESC_LIST), hex(desc_pa))
-    prev = None
     chain_len = 0
     bad_ops = []
     while desc_pa:
@@ -176,7 +175,7 @@ def main(argv):
         if chain_len > MAX_DESCS:
             bad_ops.append('chain too long')
             break
-        prev, desc_pa = desc_pa, nxt
+        desc_pa = nxt
     check('chain_length_equals_ndesc', chain_len == ndesc, chain_len)
     check('chain_terminates_with_zero', desc_pa == 0, desc_pa)
     check('ops_consumed_exactly', remaining == 0 and seen_ops == nops,

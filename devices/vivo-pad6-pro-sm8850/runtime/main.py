@@ -822,7 +822,6 @@ def _approved_inputs(env, run_id, store, common):
 
 
 def _input_digests(env, run_id, store, common):
-    run_dir = Path(store.run_dir)
     descriptor = common["storage_res"].get("descriptor")
     if not isinstance(descriptor, dict):
         raise RunAbort("descriptor_missing")

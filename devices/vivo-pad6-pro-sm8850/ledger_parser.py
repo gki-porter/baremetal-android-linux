@@ -1149,7 +1149,8 @@ def build_bucket_report(rep: dict) -> dict:
     complete, reasons = report_complete(rep)
     ranges = rep["sgl_ranges"]
     buckets = []
-    for nm, ex_lo, ex_hi, mask in EXCLUDES:
+    for entry in EXCLUDES:
+        nm, ex_lo, ex_hi = entry[:3]
         b0 = ex_lo >> BUCKET_SHIFT
         b1 = (ex_hi - 1) >> BUCKET_SHIFT
         for b in range(b0, b1 + 1):

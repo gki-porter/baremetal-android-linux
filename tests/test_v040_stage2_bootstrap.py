@@ -636,7 +636,6 @@ class ReleaseBuilderStage2Test(unittest.TestCase):
                 "--verify-double-build",
             ], cwd=ROOT)
             self.assertEqual(build.returncode, 0, build.stderr)
-            raw_tar = out.read_bytes()
             package = temp / "bml-package"
             with tarfile.open(str(out), "r:") as archive:
                 for member in archive.getmembers():
@@ -711,10 +710,27 @@ print(json.dumps(seed, sort_keys=True))
 import json, pathlib, sys
 sys.path.insert(0, sys.argv[1])
 import native_local_stage2 as s2
+import core.stage2.mounts as mounts_mod
+persist = pathlib.Path(sys.argv[2]) / "m3"
+mounts_mod._read_mountinfo = lambda: [{
+    "target": persist.as_posix(),
+    "mount_id": "1",
+    "fstype": "ext4",
+    "source": "/dev/mapper/m3_data_rw",
+}]
+mounts_mod._probe_persist_mapping = lambda candidate, **kw: {
+    "ok": True,
+    "status": "block_device",
+    "path": candidate,
+    "resolved": candidate,
+    "dm_name": "m3_data_rw",
+    "dm_state": "dm",
+    "identity_state": "verified",
+}
 plan = s2.build_mount_plan(
     kde_root=pathlib.Path(sys.argv[2]) / "kde_root",
     lower=pathlib.Path(sys.argv[3]),
-    persist_root=pathlib.Path(sys.argv[2]) / "m3",
+    persist_root=persist,
     overlay_upper=pathlib.Path(sys.argv[2]) / "upper",
     overlay_work=pathlib.Path(sys.argv[2]) / "work",
     persist_home=pathlib.Path(sys.argv[2]) / "home",

@@ -214,7 +214,6 @@ def _aux_build_whitelist(layout, check):
 def _aux_build_context(layout, sources, check):
     a = layout['a']
     base = layout['base']
-    ops = layout['ops']
     n_ops = layout['n_ops']
     ndesc = layout['ndesc']
     vec_pages = layout['vec_pages']
@@ -289,7 +288,6 @@ def _aux_build_context(layout, sources, check):
 
 def _aux_fill_envelope(layout):
     a = layout['a']
-    base = layout['base']
     aux_pa = layout['aux_pa']
     root_pa = layout['root_pa']
     fault_pa = layout['fault_pa']

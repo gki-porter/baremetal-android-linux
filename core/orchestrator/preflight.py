@@ -232,7 +232,6 @@ def _finalize_preflight_data(system, data):
 
 def _evaluate_preflight(system, data):
     fields = data["fields"]
-    read_status = data["read_status"]
     cfg = data["cfg"]
     model = fields.get("MODEL", "")
     device = fields.get("DEVICE", "")

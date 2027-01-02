@@ -430,19 +430,37 @@ def _probe_persist_mapping(candidate, raw_userdata=RAW_USERDATA_PARTITION,
     dm_name, dm_state = _dm_mapping_name(
         info, candidate, sys_dev_root=sys_dev_root,
         sys_class_block=sys_class_block)
-    if dm_state == "dm" and dm_name != PERSIST_DEVICE_NAME:
+    identity_state = _persist_identity_state(dm_name, dm_state)
+    if identity_state == "mismatch":
+        if dm_state == "dm":
+            reason = "dm_name_mismatch"
+        elif dm_state == "not_dm":
+            reason = "not_device_mapper"
+        else:
+            reason = "dm_identity_mismatch"
         return {"ok": False, "status": "identity_mismatch",
-                "reason": "dm_name_mismatch", "path": text,
-                "dm_name": dm_name}
-    if dm_state == "not_dm":
-        return {"ok": False, "status": "identity_mismatch",
-                "reason": "not_device_mapper", "path": text}
-    if dm_state == "dm_unreadable":
-        return {"ok": False, "status": "identity_mismatch",
-                "reason": "dm_name_unreadable", "path": text}
+                "reason": reason, "path": text, "dm_name": dm_name,
+                "dm_state": dm_state, "identity_state": identity_state}
+    if identity_state != "verified":
+        reason = ("dm_name_unreadable" if dm_state == "dm_unreadable"
+                  else "dm_mapping_" + (dm_state or "unavailable"))
+        return {"ok": False, "status": "identity_unverifiable",
+                "reason": reason, "path": text, "dm_name": dm_name,
+                "dm_state": dm_state, "identity_state": identity_state}
     return {"ok": True, "status": "block_device", "path": text,
             "resolved": resolved.as_posix(), "dm_name": dm_name,
-            "dm_state": dm_state}
+            "dm_state": dm_state, "identity_state": identity_state}
+
+
+def _persist_identity_state(dm_name, dm_state):
+    """Classify device identity as verified, mismatch or unverifiable."""
+    if dm_state == "dm":
+        if dm_name == PERSIST_DEVICE_NAME:
+            return "verified"
+        return "mismatch"
+    if dm_state == "not_dm":
+        return "mismatch"
+    return "unverifiable"
 
 
 def _probe_raw_userdata_identity(text, info, is_block, raw_userdata):
@@ -547,15 +565,22 @@ def _verify_kde_lower_mount(entry, kde_rootfs_candidates):
     return False, "lower_mount_source_unverified"
 
 
-def _select_persist_device(persist_devices):
+def _select_persist_device(persist_devices,
+                           sys_dev_root=Path("/sys/dev/block"),
+                           sys_class_block=Path("/sys/class/block")):
     device_choice = None
     device_probe = None
+    device_identity_state = "unverifiable"
     device_status = "missing"
     probe_results = []
     safe_candidates = []
     for candidate in persist_devices or ():
-        probe = _probe_persist_mapping(candidate)
+        probe = _probe_persist_mapping(
+            candidate, sys_dev_root=sys_dev_root,
+            sys_class_block=sys_class_block)
         row = {"status": probe.get("status")}
+        if probe.get("identity_state") is not None:
+            row["identity_state"] = probe["identity_state"]
         if not probe.get("forbidden"):
             row["path"] = probe.get("path")
             safe_candidates.append(probe.get("path"))
@@ -563,16 +588,21 @@ def _select_persist_device(persist_devices):
             row["path"] = None
             row["reason"] = probe.get("reason", "raw_userdata_forbidden")
         probe_results.append(row)
-        if probe.get("ok") and device_choice is None:
+        if (probe.get("ok") and probe.get("identity_state") == "verified"
+                and device_choice is None):
             device_choice = probe["path"]
             device_probe = probe
             device_status = "block_device"
+            device_identity_state = "verified"
             break
         if device_choice is None:
             device_status = probe.get("status", "missing")
+            if probe.get("identity_state") is not None:
+                device_identity_state = probe["identity_state"]
     return {
         "device_choice": device_choice,
         "device_probe": device_probe,
+        "identity_state": device_identity_state,
         "device_status": device_status,
         "probe_results": probe_results,
         "safe_candidates": safe_candidates,
@@ -583,6 +613,7 @@ def _persistent_mount_state(persist_entry, selected):
     device_choice = selected["device_choice"]
     device_probe = selected["device_probe"]
     device_status = selected["device_status"]
+    identity_state = selected.get("identity_state", "unverifiable")
     if persist_entry is not None:
         entry_source = persist_entry.get("source")
         if _is_forbidden_persist_path(entry_source or ""):
@@ -596,10 +627,14 @@ def _persistent_mount_state(persist_entry, selected):
             return "blocked", "mounted_unknown_source"
         return "skip", "mounted_ext4"
     if device_choice is not None:
+        if identity_state != "verified":
+            return "blocked", "device_identity_unverifiable"
         return "mount", "not_mounted"
     if device_status in ("identity_mismatch", "not_device_mapper",
                          "identity_unverified", "not_block_device"):
         return "blocked", "device_identity_mismatch"
+    if device_status == "identity_unverifiable":
+        return "blocked", "device_identity_unverifiable"
     if device_status == "raw_userdata_forbidden":
         return "blocked", "device_forbidden"
     return "blocked", "device_missing"
@@ -607,6 +642,9 @@ def _persistent_mount_state(persist_entry, selected):
 
 def _persistent_mount_operation(persist_root, selected, persist_entry):
     action, status = _persistent_mount_state(persist_entry, selected)
+    identity_state = selected.get("identity_state", "unverifiable")
+    verified_mapping = (selected["device_choice"] is not None
+                        and identity_state == "verified")
     return {
         "id": "persistent_ext4_mount",
         "required": True,
@@ -618,7 +656,8 @@ def _persistent_mount_operation(persist_root, selected, persist_entry):
         "action": action,
         "current": status,
         "device_status": selected["device_status"],
-        "verified_mapping": selected["device_choice"] is not None,
+        "verified_mapping": verified_mapping,
+        "identity_state": identity_state,
         "device_probe": selected["probe_results"],
         "idempotence": ("skip only when target is already mounted as ext4 "
                         "from the verified m3_data_rw mapping"),
@@ -648,16 +687,33 @@ def _stack_directory_operations(overlay_upper, overlay_work,
     return operations
 
 
-def _select_kde_image(kde_rootfs_candidates):
+def _path_under(path, root):
+    path_text = posixpath.normpath(_device_text(path))
+    root_text = posixpath.normpath(_device_text(root))
+    return (path_text == root_text
+            or path_text.startswith(root_text.rstrip("/") + "/"))
+
+
+def _select_kde_image(kde_rootfs_candidates, persist_root=None,
+                      persist_ready=True):
     for img_cand in (kde_rootfs_candidates or ()):
+        if (persist_root is not None and not persist_ready
+                and _path_under(img_cand, persist_root)):
+            continue
         img_path = Path(img_cand)
         if img_path.is_file():
             return str(img_path)
     return None
 
 
+def _has_deferred_kde_image(candidates, persist_root):
+    return any(_path_under(candidate, persist_root)
+               for candidate in (candidates or ()))
+
+
 def _lower_mount_state(lower_entry, lower_content_state,
-                       lower_missing_files, kde_image, candidates):
+                       lower_missing_files, kde_image, candidates,
+                       defer_image=False):
     if lower_entry is not None:
         mount_ok, mount_reason = _verify_kde_lower_mount(
             lower_entry, candidates)
@@ -676,6 +732,8 @@ def _lower_mount_state(lower_entry, lower_content_state,
     if lower_content_state in ("missing", "empty", "incomplete"):
         if kde_image is not None:
             return "mount", "not_mounted"
+        if defer_image:
+            return "deferred", "awaiting_persist_mount"
         if lower_content_state == "empty":
             return "blocked", "lower_empty"
         if lower_content_state == "incomplete":
@@ -720,6 +778,8 @@ def _overlay_mount_state(kde_entry, lower_action, lower_status):
         if kde_entry.get("fstype") == "overlay":
             return "skip", "mounted_overlay"
         return "blocked", "mounted_other_fs"
+    if lower_action == "deferred":
+        return "deferred", "awaiting_lower_mount"
     if lower_action in ("skip", "mount"):
         return ("mount",
                 "not_mounted" if lower_action == "skip"
@@ -772,14 +832,56 @@ def _home_bind_mount_operation(home_target, persist_home, home_entry):
     }
 
 
+def _rootfs_mount_operations(kde_root, lower, persist_root,
+                             overlay_upper, overlay_work, persist_home,
+                             kde_rootfs_candidates, mounts, persist_ready,
+                             defer_internal_image):
+    lower_entry = _mount_for(mounts, lower)
+    kde_image = _select_kde_image(
+        kde_rootfs_candidates, persist_root, persist_ready)
+    defer_image = (not persist_ready and defer_internal_image
+                   and _has_deferred_kde_image(
+                       kde_rootfs_candidates, persist_root))
+    lower_content_state, lower_missing_files = _kde_lower_content_state(lower)
+    lower_action, lower_status = _lower_mount_state(
+        lower_entry, lower_content_state, lower_missing_files,
+        kde_image, kde_rootfs_candidates, defer_image=defer_image)
+    lower_operation = _lower_mount_operation(
+        lower, kde_image, kde_rootfs_candidates, lower_action, lower_status,
+        lower_content_state, lower_missing_files)
+    lower_operation["phase"] = "rootfs"
+    kde_entry = _mount_for(mounts, kde_root)
+    overlay_action, overlay_status = _overlay_mount_state(
+        kde_entry, lower_action, lower_status)
+    overlay_operation = _overlay_mount_operation(
+        kde_root, lower, overlay_upper, overlay_work,
+        overlay_action, overlay_status)
+    overlay_operation["phase"] = "rootfs"
+    home_target = kde_root / "root"
+    home_entry = _mount_for(mounts, home_target)
+    home_operation = _home_bind_mount_operation(
+        home_target, persist_home, home_entry)
+    home_operation["phase"] = "rootfs"
+    return [lower_operation, overlay_operation, home_operation], home_target
+
+
 def build_mount_plan(kde_root=KDE_ROOT, lower=KDE_LOWER,
                      persist_root=PERSIST_ROOT,
                      persist_devices=PERSIST_DEVICE_CANDIDATES,
                      overlay_upper=OVERLAY_UPPER,
                      overlay_work=OVERLAY_WORK,
                      persist_home=PERSIST_HOME,
-                     kde_rootfs_candidates=KDE_ROOTFS_IMAGE_CANDIDATES):
-    """Build the persistent ext4 + kde_lower loop + OverlayFS + home bind plan."""
+                     kde_rootfs_candidates=KDE_ROOTFS_IMAGE_CANDIDATES,
+                     sys_dev_root=Path("/sys/dev/block"),
+                     sys_class_block=Path("/sys/class/block")):
+    """Build the phased persist + rootfs mount plan.
+
+    Phase 1 validates and mounts ``/mnt/m3-persist`` plus its stack
+    directories.  Phase 2 (kde-rootfs image resolution, loop mount, overlay
+    and home bind) is only finalized after phase 1 succeeds, so an image
+    stored inside the persistent filesystem is never inspected before that
+    filesystem is mounted.
+    """
     kde_root = Path(kde_root)
     lower = Path(lower)
     persist_root = Path(persist_root)
@@ -787,31 +889,24 @@ def build_mount_plan(kde_root=KDE_ROOT, lower=KDE_LOWER,
     overlay_work = Path(overlay_work)
     persist_home = Path(persist_home)
     mounts = _read_mountinfo()
-    selected = _select_persist_device(persist_devices)
+    selected = _select_persist_device(
+        persist_devices, sys_dev_root=sys_dev_root,
+        sys_class_block=sys_class_block)
     persist_entry = _mount_for(mounts, persist_root)
-    operations = [_persistent_mount_operation(
-        persist_root, selected, persist_entry)]
-    operations.extend(_stack_directory_operations(
-        overlay_upper, overlay_work, persist_home, kde_root))
-    lower_entry = _mount_for(mounts, lower)
-    kde_img_choice = _select_kde_image(kde_rootfs_candidates)
-    lower_content_state, lower_missing_files = _kde_lower_content_state(lower)
-    lower_action, lower_status = _lower_mount_state(
-        lower_entry, lower_content_state, lower_missing_files,
-        kde_img_choice, kde_rootfs_candidates)
-    operations.append(_lower_mount_operation(
-        lower, kde_img_choice, kde_rootfs_candidates, lower_action,
-        lower_status, lower_content_state, lower_missing_files))
-    kde_entry = _mount_for(mounts, kde_root)
-    overlay_action, overlay_status = _overlay_mount_state(
-        kde_entry, lower_action, lower_status)
-    operations.append(_overlay_mount_operation(
-        kde_root, lower, overlay_upper, overlay_work,
-        overlay_action, overlay_status))
-    home_target = kde_root / "root"
-    home_entry = _mount_for(mounts, home_target)
-    operations.append(_home_bind_mount_operation(
-        home_target, persist_home, home_entry))
+    persist_operation = _persistent_mount_operation(
+        persist_root, selected, persist_entry)
+    persist_operation["phase"] = "persist"
+    persist_ready = persist_operation["action"] == "skip"
+    operations = [persist_operation]
+    stack_operations = _stack_directory_operations(
+        overlay_upper, overlay_work, persist_home, kde_root)
+    for operation in stack_operations:
+        operation["phase"] = "persist"
+    operations.extend(stack_operations)
+    rootfs_operations, home_target = _rootfs_mount_operations(
+        kde_root, lower, persist_root, overlay_upper, overlay_work,
+        persist_home, kde_rootfs_candidates, mounts, persist_ready, True)
+    operations.extend(rootfs_operations)
     return {
         "kde_root": _p(kde_root),
         "lowerdir": _p(lower),
@@ -821,6 +916,15 @@ def build_mount_plan(kde_root=KDE_ROOT, lower=KDE_LOWER,
         "home_source": _p(persist_home),
         "home_target": _p(home_target),
         "mount_table_entries": len(mounts),
+        "phased": True,
+        "phase_order": ["persist", "rootfs"],
+        "persist_ready": persist_ready,
+        "persist_probe": {
+            "sys_dev_root": _p(sys_dev_root),
+            "sys_class_block": _p(sys_class_block),
+        },
+        "kde_rootfs_candidates": [
+            str(candidate) for candidate in (kde_rootfs_candidates or ())],
         "operations": operations,
     }
 
@@ -836,6 +940,25 @@ def _forbidden_plan_source(plan, records):
                 "action": operation.get("action"),
                 "ok": False,
                 "reason": "persistent_device_forbidden",
+            })
+            return True
+    return False
+
+
+def _unverified_persistent_operation(plan, records):
+    for operation in plan["operations"]:
+        if operation.get("id") != "persistent_ext4_mount":
+            continue
+        if operation.get("action") not in ("skip", "mount",
+                                           "mount_after_mkdir"):
+            continue
+        if (operation.get("verified_mapping") is not True
+                or operation.get("identity_state") != "verified"):
+            records.append({
+                "id": operation["id"],
+                "action": operation.get("action"),
+                "ok": False,
+                "reason": "persistent_mapping_unverified",
             })
             return True
     return False
@@ -867,8 +990,12 @@ def _validate_mount_source(operation, record):
             record["ok"] = False
             record["reason"] = "persistent_device_forbidden"
             return False
-        if (operation.get("verified_mapping") is True
-                and _device_text(source).rsplit("/", 1)[-1]
+        if (operation.get("verified_mapping") is not True
+                or operation.get("identity_state") != "verified"):
+            record["ok"] = False
+            record["reason"] = "persistent_mapping_unverified"
+            return False
+        if (_device_text(source).rsplit("/", 1)[-1]
                 != PERSIST_DEVICE_NAME):
             record["ok"] = False
             record["reason"] = "persistent_device_identity_rejected"
@@ -942,9 +1069,9 @@ def _apply_directory_action(operation, target):
 
 def _apply_mount_action(operation, target, record, run, reader, owned):
     """Run one mount operation; return (failure, stop)."""
-    _prepare_mount_directories(operation, target)
     if not _validate_mount_source(operation, record):
         return True, True
+    _prepare_mount_directories(operation, target)
     done = run(_mount_argv(operation, target), timeout=15)
     record["returncode"] = done.returncode
     if done.returncode != 0:
@@ -959,20 +1086,18 @@ def _apply_mount_action(operation, target, record, run, reader, owned):
     return False, False
 
 
-def apply_mount_plan(plan, run=None, mounts_reader=None):
-    """Apply the mount plan; return records and owned mount points."""
-    run = run or _run_command
-    reader = mounts_reader or _read_mountinfo
-    records = []
-    owned = []
-    result = {"ok": True, "operations": records, "owned_mounts": owned}
-    if _forbidden_plan_source(plan, records):
-        result["ok"] = False
-        return result
-    if _blocked_required_operations(plan, records):
-        result["ok"] = False
-        return result
-    for operation in plan["operations"]:
+def _build_rootfs_operations(plan, mounts):
+    """Resolve phase 2 operations after the persistent mount is in place."""
+    operations, _home_target = _rootfs_mount_operations(
+        Path(plan["kde_root"]), Path(plan["lowerdir"]),
+        Path(plan["persistent_ext4"]), Path(plan["overlay_upper"]),
+        Path(plan["overlay_work"]), Path(plan["home_source"]),
+        tuple(plan.get("kde_rootfs_candidates") or ()), mounts, True, False)
+    return operations
+
+
+def _apply_operations(operations, records, result, run, reader, owned):
+    for operation in operations:
         action = operation["action"]
         record = {"id": operation["id"], "action": action, "ok": True}
         if action in ("skip", "blocked"):
@@ -1006,6 +1131,154 @@ def apply_mount_plan(plan, run=None, mounts_reader=None):
         records.append(record)
         if not record["ok"] and operation.get("required"):
             break
+
+
+def _recheck_persistent_identity(plan, operation):
+    """Re-probe the persistent mapping identity at execution time."""
+    probe_context = plan.get("persist_probe")
+    if not plan.get("phased") and not isinstance(probe_context, dict):
+        # Legacy non-phased plans without recorded probe context retain
+        # structural validation only; Stage 2 always builds phased plans.
+        return None, None
+    if isinstance(probe_context, dict):
+        sys_dev_root = probe_context.get("sys_dev_root")
+        sys_class_block = probe_context.get("sys_class_block")
+    else:
+        sys_dev_root = None
+        sys_class_block = None
+    sys_dev_root = Path(sys_dev_root or "/sys/dev/block")
+    sys_class_block = Path(sys_class_block or "/sys/class/block")
+    source = operation.get("source")
+    if not isinstance(source, str) or not source:
+        probe = {"ok": False, "status": "missing",
+                 "identity_state": "unverifiable",
+                 "reason": "source_missing"}
+    else:
+        probe = _probe_persist_mapping(
+            source, sys_dev_root=sys_dev_root,
+            sys_class_block=sys_class_block)
+    if (probe.get("ok") is True
+            and probe.get("identity_state") == "verified"):
+        return None, probe
+    failure = {
+        "id": operation.get("id"),
+        "action": operation.get("action"),
+        "ok": False,
+        "reason": "persistent_identity_recheck_failed",
+        "identity_state": probe.get("identity_state", "unverifiable"),
+        "device_status": probe.get("status"),
+        "dm_state": probe.get("dm_state"),
+        "dm_name": probe.get("dm_name"),
+    }
+    return failure, probe
+
+
+def _recheck_plan_persistent_identity(plan):
+    """Return ``(failure_record, probe, operation)`` for the persist op."""
+    for operation in plan.get("operations", ()):
+        if not isinstance(operation, dict):
+            continue
+        if operation.get("id") != "persistent_ext4_mount":
+            continue
+        if operation.get("action") not in (
+                "mount", "skip", "mount_after_mkdir"):
+            continue
+        failure, probe = _recheck_persistent_identity(plan, operation)
+        return failure, probe, operation
+    return None, None, None
+
+
+def _verify_persist_mount_before_rootfs(plan, operation, mounts, probe):
+    """Confirm /mnt/m3-persist is really mounted before phase "rootfs"."""
+    target = (operation or {}).get("target") or plan.get("persistent_ext4")
+    target_text = _p(target) if target is not None else ""
+
+    def failure(reason, **extra):
+        record = {
+            "id": "persistent_ext4_mount",
+            "action": "verify_mounted_before_rootfs",
+            "ok": False,
+            "reason": reason,
+            "target": target_text,
+        }
+        record.update(extra)
+        return record
+
+    entries = _mount_entries_for(mounts, target)
+    if not entries:
+        return failure("persist_mount_missing_before_rootfs")
+    entry = _top_mount_entry(entries)
+    if entry is None:
+        return failure("persist_mount_ambiguous_before_rootfs")
+    if entry.get("fstype") != "ext4":
+        return failure("persist_mount_not_ext4_before_rootfs",
+                       fstype=entry.get("fstype"))
+    source = entry.get("source")
+    if _is_forbidden_persist_path(source or ""):
+        return failure("mounted_raw_userdata")
+    expected_source = (operation or {}).get("source")
+    if probe is not None:
+        matched = (isinstance(expected_source, str)
+                   and _persist_mount_source_matches(
+                       source, expected_source, probe))
+    else:
+        matched = (isinstance(source, str)
+                   and isinstance(expected_source, str)
+                   and _device_text(source)
+                   == _device_text(expected_source))
+    if not matched:
+        return failure("persist_mount_source_mismatch_before_rootfs")
+    return None
+
+
+def apply_mount_plan(plan, run=None, mounts_reader=None):
+    """Apply the mount plan; return records and owned mount points."""
+    run = run or _run_command
+    reader = mounts_reader or _read_mountinfo
+    records = []
+    owned = []
+    result = {"ok": True, "operations": records, "owned_mounts": owned}
+    if _forbidden_plan_source(plan, records):
+        result["ok"] = False
+        return result
+    if _unverified_persistent_operation(plan, records):
+        result["ok"] = False
+        return result
+    if _blocked_required_operations(plan, records):
+        result["ok"] = False
+        return result
+    recheck_failure, persist_probe, persist_operation = (
+        _recheck_plan_persistent_identity(plan))
+    if recheck_failure is not None:
+        records.append(recheck_failure)
+        result["ok"] = False
+        return result
+    if not plan.get("phased"):
+        _apply_operations(plan["operations"], records, result, run, reader,
+                          owned)
+    else:
+        persist_operations = [
+            operation for operation in plan["operations"]
+            if operation.get("phase") == "persist"
+        ]
+        _apply_operations(persist_operations, records, result, run, reader,
+                          owned)
+        if result["ok"]:
+            mount_failure = _verify_persist_mount_before_rootfs(
+                plan, persist_operation, reader(), persist_probe)
+            if mount_failure is not None:
+                records.append(mount_failure)
+                result["ok"] = False
+        if result["ok"]:
+            rootfs_operations = _build_rootfs_operations(plan, reader())
+            blocked = []
+            if _blocked_required_operations(
+                    {"operations": rootfs_operations}, blocked):
+                records.extend(blocked)
+                result["ok"] = False
+            else:
+                _apply_operations(rootfs_operations, records, result, run,
+                                  reader, owned)
     if result["ok"]:
         mounts = reader()
         for required_target in (plan["kde_root"], plan["home_target"],
@@ -1095,9 +1368,3 @@ def _unmount_owned(owned_mounts, run=None, mounts_reader=None):
     reader = mounts_reader or _read_mountinfo
     return [_unmount_one_owned(entry, run, reader)
             for entry in reversed(owned_mounts)]
-
-
-_ORIGINAL_FUNCTIONS = {
-    name: value for name, value in list(globals().items())
-    if not name.startswith("__")
-}

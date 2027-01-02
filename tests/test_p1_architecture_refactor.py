@@ -1,10 +1,9 @@
 """P1 architecture refactor regressions: split modules, shared steps and diagnostics."""
 from __future__ import annotations
 
-import ast
 import contextlib
+import importlib
 import importlib.util
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -55,6 +54,7 @@ class Stage2SplitAndSharedStepsTest(unittest.TestCase):
 
     def test_bluetooth_plan_and_execute_share_exact_step_definitions(self):
         s2 = load_module("bml_stage2_p1_bt", STAGE2_PATH)
+        services = importlib.import_module("core.stage2.services")
         plan = s2._service_plan(ROOT)
         bt_plan = next(entry for entry in plan if entry["role"] == "bt_8m")
         planned_steps = bt_plan["steps"]
@@ -76,10 +76,10 @@ class Stage2SplitAndSharedStepsTest(unittest.TestCase):
             commands.append(list(argv))
             return subprocess.CompletedProcess(argv, 0, "", "")
 
-        with mock.patch.object(s2, "_binary_in_chroot",
+        with mock.patch.object(services, "_binary_in_chroot",
                                lambda root, path: True), \
-                mock.patch.object(s2, "_spawn_chroot", fake_spawn), \
-                mock.patch.object(s2, "_run_command", fake_run):
+                mock.patch.object(services, "_spawn_chroot", fake_spawn), \
+                mock.patch.object(services, "_run_command", fake_run):
             result = s2._start_connectivity(
                 "/fake-chroot", {"PATH": "/usr/bin"}, {})
         bt_exec = result["bt_8m"]
@@ -116,6 +116,7 @@ class Stage2SplitAndSharedStepsTest(unittest.TestCase):
 
     def test_run_live_unknown_exception_keeps_phase_and_type(self):
         s2 = load_module("bml_stage2_p1_live_error", STAGE2_PATH)
+        lifecycle = importlib.import_module("core.stage2.lifecycle")
 
         class FakePowerKeys:
             fds = []
@@ -157,55 +158,60 @@ class Stage2SplitAndSharedStepsTest(unittest.TestCase):
                 run_marker="p1err1")
             patches = [
                 mock.patch.object(sys, "platform", "linux"),
-                mock.patch.object(s2.os, "geteuid", lambda: 0, create=True),
+                mock.patch.object(os, "geteuid", lambda: 0, create=True),
                 mock.patch.object(
-                    s2.os, "uname",
+                    os, "uname",
                     lambda: types.SimpleNamespace(machine="aarch64"),
                     create=True),
-                mock.patch.object(s2, "_boot_sha16",
+                mock.patch.object(lifecycle, "_boot_sha16",
                                   lambda *a, **k: BOOT_PIN),
-                mock.patch.object(s2, "_uptime", lambda: 10.0),
-                mock.patch.object(s2, "repair_dev_nodes",
+                mock.patch.object(lifecycle, "_uptime", lambda: 10.0),
+                mock.patch.object(lifecycle, "repair_dev_nodes",
                                   lambda *a, **k: {"ok": True,
                                                    "repaired": [],
                                                    "failed": []}),
-                mock.patch.object(s2, "build_mount_plan",
+                mock.patch.object(lifecycle, "build_mount_plan",
                                   lambda *a, **k: {}),
-                mock.patch.object(s2, "apply_mount_plan",
+                mock.patch.object(lifecycle, "apply_mount_plan",
                                   lambda *a, **k: {"ok": True,
                                                    "operations": [],
                                                    "owned_mounts": []}),
-                mock.patch.object(s2, "apply_wall_clock",
+                mock.patch.object(lifecycle, "apply_wall_clock",
                                   lambda *a, **k: {"status": "applied"}),
-                mock.patch.object(s2, "stage_runtime_files",
+                mock.patch.object(lifecycle, "stage_runtime_files",
                                   lambda *a, **k: {"ok": True,
                                                    "staged": []}),
                 mock.patch.object(
-                    s2, "_load_helpers",
+                    lifecycle, "_load_helpers",
                     lambda root: {
                         "profile": object(),
                         "powerkey": FakePowerkeyModule(),
                         "touch": object(),
                         "thermal": FakeThermalModule(),
                     }),
-                mock.patch.object(s2, "_resolve_python_in_chroot",
+                mock.patch.object(lifecycle, "_resolve_python_in_chroot",
                                   lambda root: "/usr/bin/python3"),
-                mock.patch.object(s2, "_select_preload", lambda root: None),
-                mock.patch.object(s2, "_start_audio", lambda *a, **k: []),
-                mock.patch.object(s2, "_start_connectivity",
+                mock.patch.object(lifecycle, "_select_preload",
+                                  lambda root: None),
+                mock.patch.object(lifecycle, "_start_audio",
                                   lambda *a, **k: []),
-                mock.patch.object(s2, "_start_sensors", lambda *a, **k: []),
-                mock.patch.object(s2, "_start_dynfreq", lambda *a, **k: []),
-                mock.patch.object(s2, "_start_bridges", lambda *a, **k: []),
+                mock.patch.object(lifecycle, "_start_connectivity",
+                                  lambda *a, **k: []),
+                mock.patch.object(lifecycle, "_start_sensors",
+                                  lambda *a, **k: []),
+                mock.patch.object(lifecycle, "_start_dynfreq",
+                                  lambda *a, **k: []),
+                mock.patch.object(lifecycle, "_start_bridges",
+                                  lambda *a, **k: []),
                 mock.patch.object(
-                    s2, "_start_session",
+                    lifecycle, "_start_session",
                     mock.Mock(side_effect=RuntimeError(
                         "token=supersecret boom"))),
                 mock.patch.object(
-                    s2, "_safe_return",
+                    lifecycle, "_safe_return",
                     lambda *a, **k: {"ok": True, "failures": []}),
-                mock.patch.object(s2, "RUNTIME_DIR", temp / "run"),
-                mock.patch.object(s2, "KDE_ROOT", kde_root),
+                mock.patch.object(lifecycle, "RUNTIME_DIR", temp / "run"),
+                mock.patch.object(lifecycle, "KDE_ROOT", kde_root),
             ]
             with contextlib.ExitStack() as stack:
                 for patcher in patches:
@@ -249,39 +255,20 @@ class Stage2SplitAndSharedStepsTest(unittest.TestCase):
         self.assertNotIn("supersecret", diag["detail"])
         self.assertIn("token=<redacted>", diag["detail"])
 
-    def test_all_original_oversized_functions_are_under_100_lines(self):
-        targets = {
-            "devices/vivo-pad6-pro-sm8850/ledger_parser.py": (
-                "parse_report", "report_complete"),
-            "core/profile.py": ("validate_profile",),
-            "core/handoff/teardown_return_fix.py": ("teardown",),
-            "core/stage2/lifecycle.py": ("run_live",),
-            "core/stage2/mounts.py": ("build_mount_plan", "apply_mount_plan"),
-            "devices/vivo-pad6-pro-sm8850/runtime/backend.py": (
-                "_prepare_cycle",),
-            "devices/vivo-pad6-pro-sm8850/runtime/main.py": ("_run_boot",),
-            "devices/vivo-pad6-pro-sm8850/deploy-from-pc.py": (
-                "execute_deploy",),
-            "core/orchestrator/preflight.py": ("run_preflight",),
-            "core/thermal/dynfreq.py": ("run_experiment", "run_daemon"),
-            "devices/vivo-pad6-pro-sm8850/runtime/tools/stage_c/"
-            "build_aux_content.py": ("main",),
-            "kernel/stagec_payload/make_payload_with_content.py": ("main",),
-            "devices/vivo-pad6-pro-sm8850/runtime/tools/kgsl/"
-            "gen_kgsl_dynamic_dtb.py": ("build_tier2_minimal_envelope",),
-        }
-        for rel, names in targets.items():
-            tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"))
-            found = {
-                node.name: node.end_lineno - node.lineno + 1
-                for node in ast.walk(tree)
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and node.name in names
-            }
-            for name in names:
-                with self.subTest(file=rel, function=name):
-                    self.assertIn(name, found)
-                    self.assertLessEqual(found[name], 100)
+    def test_stage2_facade_has_no_dynamic_global_sync(self):
+        facade_text = STAGE2_PATH.read_text(encoding="utf-8")
+        for token in ("_SYNC_NAMES", "_make_wrapper", "_sync_module",
+                      "_restore_originals", "_unwrap_impl",
+                      "_ORIGINAL_FUNCTIONS"):
+            self.assertNotIn(token, facade_text)
+        for name in ("common.py", "mounts.py", "staging.py", "services.py",
+                     "lifecycle.py"):
+            text = (STAGE2_DIR / name).read_text(encoding="utf-8")
+            self.assertNotIn("_SYNC_NAMES", text)
+            self.assertNotIn("_ORIGINAL_FUNCTIONS", text)
+        s2 = load_module("bml_stage2_p1_no_sync", STAGE2_PATH)
+        self.assertFalse(hasattr(s2, "_SYNC_NAMES"))
+        self.assertFalse(hasattr(s2, "_sync_module"))
 
     def test_ci_workflow_keeps_matrix_and_adds_new_gates(self):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(

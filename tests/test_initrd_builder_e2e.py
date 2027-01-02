@@ -6,7 +6,6 @@ through the real device runtime initrd.py assembly and readback checks.
 """
 from __future__ import annotations
 
-import gzip
 import hashlib
 import importlib.util
 import json

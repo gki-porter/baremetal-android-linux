@@ -346,9 +346,10 @@ def _partition_geometry(system, sys_partition=M3_SYS_PARTITION):
 
 def _run_storage(system, argv, timeout=120, reason="storage_command_failed"):
     try:
-        rc, out, err = system.run(argv, timeout=timeout)
+        result = system.run(argv, timeout=timeout)
     except (OSError, ValueError):
         raise StorageError(reason)
+    rc, out = result[0], result[1]
     if rc != 0:
         raise StorageError(reason + "_rc_" + str(rc))
     return out or ""

@@ -7,7 +7,8 @@ default) or another explicitly verified non-raw device node is accepted.
 Raw ``/dev/block/by-name/userdata`` and other raw partition nodes are always
 rejected.  The helper never creates a filesystem and never writes to the
 underlying block device; it only verifies the ext4 superblock magic and
-performs an idempotent mount.
+performs an idempotent mount.  The default mode is a read-only dry-run;
+actual mounting requires an explicit ``--apply`` flag.
 """
 from __future__ import annotations
 
@@ -202,7 +203,8 @@ def apply_mount_plan(plan, run=None, mounts_reader=None):
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="Safely mount an existing M3 persistent ext4 device.")
+        description="Safely mount an existing M3 persistent ext4 device.",
+        allow_abbrev=False)
     parser.add_argument("--device", default=DEFAULT_DEVICE,
                         help="dedicated device-mapper node "
                              "(default: /dev/mapper/m3_data_rw)")
@@ -212,8 +214,12 @@ def build_parser():
     parser.add_argument("--options", default="rw,noatime")
     parser.add_argument("--ro", action="store_true",
                         help="shorthand for read-only,noatime options")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="validate and print the plan without mounting")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true",
+                      help="validate and print the plan without mounting "
+                           "(default)")
+    mode.add_argument("--apply", action="store_true",
+                      help="explicitly perform the idempotent mount")
     parser.add_argument("--json", action="store_true")
     return parser
 
@@ -221,11 +227,12 @@ def build_parser():
 def main(argv=None):
     args = build_parser().parse_args(argv)
     options = "ro,noatime" if args.ro else args.options
+    apply = bool(args.apply)
     try:
         plan = build_mount_plan(
             device=args.device, mount_point=args.mount_point,
-            options=options, fstype=args.fstype, dry_run=args.dry_run)
-        if not args.dry_run:
+            options=options, fstype=args.fstype, dry_run=not apply)
+        if apply:
             plan = apply_mount_plan(plan)
     except (MountHelperError, OSError, ValueError) as exc:
         print("ERROR: " + str(exc), file=sys.stderr)

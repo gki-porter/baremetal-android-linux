@@ -7,9 +7,7 @@ import hashlib
 import importlib.util
 import io
 import json
-import os
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tarfile
@@ -20,6 +18,8 @@ from unittest import mock
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 STAGE2_PATH = ROOT / "core" / "stage2" / "native_local_stage2.py"
 BUILDER_PATH = ROOT / "tools" / "initrd_builder" / "build_initrd_templates.py"
 RELEASE_BUILDER_PATH = ROOT / "tools" / "release_builder" / "build_release_tar.py"
@@ -207,7 +207,7 @@ class StorageHelpersDistributionTest(unittest.TestCase):
                 prepared_initrd=None, fixed_tar=None,
                 init_override=init_data)
             self.assertTrue(summary["ok"])
-            read_rows, read_raw = self.runtime.unpack_newc_gzip(output)
+            read_rows = self.runtime.unpack_newc_gzip(output)[0]
             read_map = {name: data for name, data, _fields in read_rows}
             for name in HELPER_NAMES:
                 self.assertEqual(
@@ -282,10 +282,88 @@ class StorageHelpersDistributionTest(unittest.TestCase):
             self.assertNotEqual(forbidden.returncode, 0)
             self.assertIn("forbidden", forbidden.stderr.lower())
 
+    def test_mount_helper_defaults_to_dry_run_and_requires_apply(self):
+        helper_path = HELPERS_DIR / "m3-mount-existing.py"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            ext4 = bytearray(4096)
+            ext4[1024 + 0x38:1024 + 0x3a] = b"\x53\xef"
+            fake_device = temp / "m3_data_rw"
+            fake_device.write_bytes(bytes(ext4))
+            mount_point = temp / "mnt"
+            mount_point.mkdir()
+            for extra in ((), ("--dry-run",)):
+                with self.subTest(extra=extra):
+                    result = run_cmd([
+                        sys.executable, "-B", str(helper_path),
+                        "--device", str(fake_device),
+                        "--mount-point", str(mount_point),
+                        *extra, "--json"])
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    plan = json.loads(result.stdout)
+                    self.assertTrue(plan["ok"])
+                    self.assertTrue(plan["dry_run"])
+                    self.assertEqual(plan["action"], "mount")
+            # Explicit --apply is fail-closed on a regular-file fixture: it
+            # never treats a non-block node as an applicable mount source.
+            apply_regular = run_cmd([
+                sys.executable, "-B", str(helper_path),
+                "--device", str(fake_device),
+                "--mount-point", str(mount_point),
+                "--apply", "--json"])
+            self.assertNotEqual(apply_regular.returncode, 0)
+            self.assertIn("device_node_not_block", apply_regular.stderr)
+
+            helper = load_module("bml_m3_mount_existing_dry_run", helper_path)
+            apply_calls = []
+            build_calls = []
+
+            def fake_build(**kwargs):
+                build_calls.append(dict(kwargs))
+                return {
+                    "ok": True, "action": "mount",
+                    "device": kwargs["device"],
+                    "mount_point": kwargs["mount_point"],
+                    "fstype": kwargs["fstype"],
+                    "options": kwargs["options"],
+                    "dry_run": kwargs["dry_run"],
+                }
+
+            def fake_apply(plan):
+                apply_calls.append(dict(plan))
+                return dict(plan, applied=True)
+
+            with mock.patch.object(
+                    helper, "build_mount_plan", fake_build), \
+                    mock.patch.object(
+                        helper, "apply_mount_plan", fake_apply), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc_default = helper.main([
+                    "--device", "/dev/mapper/m3_data_rw",
+                    "--mount-point", "/mnt/m3-persist", "--json"])
+                rc_dry = helper.main([
+                    "--device", "/dev/mapper/m3_data_rw",
+                    "--mount-point", "/mnt/m3-persist",
+                    "--dry-run", "--json"])
+                self.assertEqual(rc_default, 0)
+                self.assertEqual(rc_dry, 0)
+                self.assertTrue(build_calls[0]["dry_run"])
+                self.assertTrue(build_calls[1]["dry_run"])
+                self.assertEqual(apply_calls, [])
+                rc_apply = helper.main([
+                    "--device", "/dev/mapper/m3_data_rw",
+                    "--mount-point", "/mnt/m3-persist",
+                    "--apply", "--json"])
+                self.assertEqual(rc_apply, 0)
+                self.assertFalse(build_calls[2]["dry_run"])
+                self.assertEqual(len(apply_calls), 1)
+                self.assertFalse(apply_calls[0]["dry_run"])
+
 
 class SafeReturnPackagingRuntimeTest(unittest.TestCase):
     def setUp(self):
         self.s2 = load_module("bml_stage2_p0_safe_return", STAGE2_PATH)
+        self.lifecycle = importlib.import_module("core.stage2.lifecycle")
         self.release_builder = load_module(
             "bml_p0_release_builder_safe_return", RELEASE_BUILDER_PATH)
         if str(ROOT) not in sys.path:
@@ -336,7 +414,7 @@ class SafeReturnPackagingRuntimeTest(unittest.TestCase):
                 [row["path"] for row in staged["staged"]])
 
             with mock.patch.object(
-                    self.s2, "_run_command",
+                    self.lifecycle, "_run_command",
                     return_value=subprocess.CompletedProcess(
                         [], 0, "", "")) as runner:
                 invoked = self.s2._invoke_safe_return(package, kde_root)
@@ -348,7 +426,7 @@ class SafeReturnPackagingRuntimeTest(unittest.TestCase):
             # Package-directory lookup works even before deployment copy.
             staged_path.unlink()
             with mock.patch.object(
-                    self.s2, "_run_command",
+                    self.lifecycle, "_run_command",
                     return_value=subprocess.CompletedProcess(
                         [], 0, "", "")) as runner:
                 invoked_pkg = self.s2._invoke_safe_return(package, kde_root)
@@ -358,16 +436,16 @@ class SafeReturnPackagingRuntimeTest(unittest.TestCase):
 
     def _safe_return_call(self, package, kde_root, runner):
         with mock.patch.object(
-                self.s2, "_persist_return_reason",
+                self.lifecycle, "_persist_return_reason",
                 lambda *a, **k: {"ok": True, "record": {}}), \
                 mock.patch.object(
-                    self.s2, "_write_return_intent",
+                    self.lifecycle, "_write_return_intent",
                     lambda *a, **k: True), \
                 mock.patch.object(
-                    self.s2, "_unmount_owned",
+                    self.lifecycle, "_unmount_owned",
                     lambda *a, **k: []), \
                 mock.patch.object(
-                    self.s2, "_run_command", runner), \
+                    self.lifecycle, "_run_command", runner), \
                 mock.patch.object(
                     self.s2.teardown if hasattr(self.s2, "teardown")
                     else __import__(
@@ -420,7 +498,7 @@ class SafeReturnPackagingRuntimeTest(unittest.TestCase):
                     / "safe-return-android"):
                 path.write_bytes(path.read_bytes() + b"\n# tampered\n")
             with mock.patch.object(
-                    self.s2, "_run_command",
+                    self.lifecycle, "_run_command",
                     return_value=subprocess.CompletedProcess([], 0, "", "")):
                 invoked = self.s2._invoke_safe_return(package, kde_root)
             self.assertEqual(invoked["status"], "error")

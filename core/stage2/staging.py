@@ -271,9 +271,3 @@ def stage_runtime_files(package_root, kde_root=KDE_ROOT):
         staged.append({"path": SAFE_RETURN_STAGED_REL, "bytes": len(data),
                        "sha256": _sha256_bytes(data)})
     return {"ok": True, "helper_root": str(helper_root), "staged": staged}
-
-
-_ORIGINAL_FUNCTIONS = {
-    name: value for name, value in list(globals().items())
-    if not name.startswith("__")
-}

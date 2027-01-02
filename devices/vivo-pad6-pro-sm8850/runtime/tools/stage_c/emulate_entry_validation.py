@@ -16,7 +16,6 @@ Usage:
 import argparse
 import hashlib
 import json
-import re
 import struct
 import sys
 from pathlib import Path

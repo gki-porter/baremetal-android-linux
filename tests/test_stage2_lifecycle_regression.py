@@ -10,9 +10,9 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import importlib
 import importlib.util
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -41,7 +41,7 @@ COMMON_KERNEL_DIR = ROOT / "kernel" / "common"
 SHARED_KERNEL_NAMES = (
     "control_context.h", "custody.c", "custody.h", "stream.c", "stream.h")
 MIC_SHA256 = (
-    "719618e12db41b4d293e836c0200a6228cfa019be3abeaaae29d751801c619fa")
+    "7e8548c363da344a906a829f7a18af7c7c0bed4ec5cf076f7517d66190ea1f00")
 BOOT_PIN = "a" * 16
 
 PLASMA_METER_BLOCK = '''Source Output #55
@@ -248,6 +248,7 @@ class FakeTimeModule:
 def run_live_scenario(temp, **options):
     """Run run_live() with every device/mount/process side effect faked."""
     s2 = load_module("bml_stage2_live_under_test", STAGE2_PATH)
+    lifecycle = importlib.import_module("core.stage2.lifecycle")
     clock = {
         "mono": 100.0,
         "up": options.get("start_up", 10.0),
@@ -306,32 +307,32 @@ def run_live_scenario(temp, **options):
     stack = contextlib.ExitStack()
     patches = [
         mock.patch.object(sys, "platform", "linux"),
-        mock.patch.object(s2.os, "geteuid", lambda: 0, create=True),
+        mock.patch.object(lifecycle.os, "geteuid", lambda: 0, create=True),
         mock.patch.object(
-            s2.os, "uname",
+            lifecycle.os, "uname",
             lambda: types.SimpleNamespace(machine="aarch64"), create=True),
-        mock.patch.object(s2, "_boot_sha16", lambda *a, **k: BOOT_PIN),
-        mock.patch.object(s2, "_uptime", lambda: clock["up"]),
-        mock.patch.object(s2, "time", FakeTimeModule(clock)),
-        mock.patch.object(s2, "_return_requested",
+        mock.patch.object(lifecycle, "_boot_sha16", lambda *a, **k: BOOT_PIN),
+        mock.patch.object(lifecycle, "_uptime", lambda: clock["up"]),
+        mock.patch.object(lifecycle, "time", FakeTimeModule(clock)),
+        mock.patch.object(lifecycle, "_return_requested",
                           options.get("return_requested", lambda: False)),
-        mock.patch.object(s2, "_read_battery_temp_c", lambda: 35.0),
+        mock.patch.object(lifecycle, "_read_battery_temp_c", lambda: 35.0),
         mock.patch.object(
-            s2, "repair_dev_nodes",
+            lifecycle, "repair_dev_nodes",
             lambda *a, **k: {"ok": True, "repaired": [], "failed": []}),
-        mock.patch.object(s2, "build_mount_plan", lambda *a, **k: {}),
+        mock.patch.object(lifecycle, "build_mount_plan", lambda *a, **k: {}),
         mock.patch.object(
-            s2, "apply_mount_plan",
+            lifecycle, "apply_mount_plan",
             lambda *a, **k: {"ok": True, "operations": [],
                              "owned_mounts": owned_mounts}),
         mock.patch.object(
-            s2, "apply_wall_clock",
+            lifecycle, "apply_wall_clock",
             lambda epoch, *a, **k: dict(wall_clock_result)),
         mock.patch.object(
-            s2, "stage_runtime_files",
+            lifecycle, "stage_runtime_files",
             lambda root, *a, **k: {"ok": True, "staged": []}),
         mock.patch.object(
-            s2, "_load_helpers",
+            lifecycle, "_load_helpers",
             lambda root: {
                 "profile": options.get("profile", object()),
                 "powerkey": powerkey,
@@ -339,28 +340,31 @@ def run_live_scenario(temp, **options):
                 "thermal": thermal,
             }),
         mock.patch.object(
-            s2, "_resolve_python_in_chroot", lambda root: "/usr/bin/python3"),
-        mock.patch.object(s2, "_select_preload", lambda root: None),
-        mock.patch.object(s2, "_start_audio", lambda *a, **k: []),
-        mock.patch.object(s2, "_start_connectivity", lambda *a, **k: []),
-        mock.patch.object(s2, "_start_sensors", lambda *a, **k: []),
-        mock.patch.object(s2, "_start_dynfreq", lambda *a, **k: []),
-        mock.patch.object(s2, "_start_bridges", lambda *a, **k: []),
-        mock.patch.object(s2, "_start_session", lambda *a, **k: []),
-        mock.patch.object(s2, "_write_heartbeat", lambda *a, **k: None),
-        mock.patch.object(s2, "RUNTIME_DIR", runtime_dir),
-        mock.patch.object(s2, "KDE_ROOT", kde_root),
-        mock.patch.object(s2, "_persist_return_reason", fake_persist),
-        mock.patch.object(s2, "_write_return_intent", fake_write_intent),
-        mock.patch.object(s2, "_invoke_safe_return", fake_invoke),
-        mock.patch.object(s2, "_unmount_owned", fake_unmount),
+            lifecycle, "_resolve_python_in_chroot",
+            lambda root: "/usr/bin/python3"),
+        mock.patch.object(lifecycle, "_select_preload", lambda root: None),
+        mock.patch.object(lifecycle, "_start_audio", lambda *a, **k: []),
+        mock.patch.object(lifecycle, "_start_connectivity",
+                          lambda *a, **k: []),
+        mock.patch.object(lifecycle, "_start_sensors", lambda *a, **k: []),
+        mock.patch.object(lifecycle, "_start_dynfreq", lambda *a, **k: []),
+        mock.patch.object(lifecycle, "_start_bridges", lambda *a, **k: []),
+        mock.patch.object(lifecycle, "_start_session", lambda *a, **k: []),
+        mock.patch.object(lifecycle, "_write_heartbeat", lambda *a, **k: None),
+        mock.patch.object(lifecycle, "RUNTIME_DIR", runtime_dir),
+        mock.patch.object(lifecycle, "KDE_ROOT", kde_root),
+        mock.patch.object(lifecycle, "_persist_return_reason", fake_persist),
+        mock.patch.object(lifecycle, "_write_return_intent",
+                          fake_write_intent),
+        mock.patch.object(lifecycle, "_invoke_safe_return", fake_invoke),
+        mock.patch.object(lifecycle, "_unmount_owned", fake_unmount),
     ]
     if options.get("safe_return_override") is not None:
         patches.append(mock.patch.object(
-            s2, "_safe_return", options["safe_return_override"]))
+            lifecycle, "_safe_return", options["safe_return_override"]))
     if options.get("powerkey_readable") is not None:
         patches.append(mock.patch.object(
-            s2, "_power_key_node_readable",
+            lifecycle, "_power_key_node_readable",
             options["powerkey_readable"]))
     try:
         for patcher in patches:
@@ -535,12 +539,14 @@ class UnmountIdentityTest(unittest.TestCase):
                     "id": "persistent_ext4_mount",
                     "required": True,
                     "fstype": "ext4",
-                    "source": "/dev/fake",
+                    "source": "/dev/mapper/m3_data_rw",
                     "target": target,
-                    "options": "rw,noatime",
-                    "action": "mount",
-                }],
-            }
+                "options": "rw,noatime",
+                "action": "mount",
+                "verified_mapping": True,
+                "identity_state": "verified",
+            }],
+        }
             mounts = [{"target": target, "mount_id": "7"}]
             result = self.s2.apply_mount_plan(
                 plan,
@@ -628,6 +634,7 @@ class UnmountIdentityTest(unittest.TestCase):
 class SafeReturnAndThermalTest(unittest.TestCase):
     def setUp(self):
         self.s2 = load_module("bml_stage2_return_under_test", STAGE2_PATH)
+        self.lifecycle = importlib.import_module("core.stage2.lifecycle")
         self.teardown = __import__(
             "core.handoff.teardown_return_fix", fromlist=["*"])
 
@@ -648,12 +655,12 @@ class SafeReturnAndThermalTest(unittest.TestCase):
 
         stack = contextlib.ExitStack()
         stack.enter_context(mock.patch.object(
-            self.s2, "_persist_return_reason", persist))
+            self.lifecycle, "_persist_return_reason", persist))
         stack.enter_context(mock.patch.object(
-            self.s2, "_write_return_intent",
+            self.lifecycle, "_write_return_intent",
             lambda *a, **k: calls["intent"].append(True) or True))
         stack.enter_context(mock.patch.object(
-            self.s2, "_invoke_safe_return", invoke))
+            self.lifecycle, "_invoke_safe_return", invoke))
         stack.enter_context(mock.patch.object(
             self.teardown, "release_return_mounts",
             lambda window: overrides.get(
@@ -661,11 +668,11 @@ class SafeReturnAndThermalTest(unittest.TestCase):
                                   "failed": []})))
         if overrides.get("unmount_exc") is not None:
             stack.enter_context(mock.patch.object(
-                self.s2, "_unmount_owned",
+                self.lifecycle, "_unmount_owned",
                 side_effect=overrides["unmount_exc"]))
         else:
             stack.enter_context(mock.patch.object(
-                self.s2, "_unmount_owned",
+                self.lifecycle, "_unmount_owned",
                 lambda owned, run=None, mounts_reader=None:
                 overrides.get("unmount_results", [])))
         return stack, calls, verdict
@@ -701,7 +708,8 @@ class SafeReturnAndThermalTest(unittest.TestCase):
                 window.pmsg_path = temp / "pmsg0"
                 return real_persist(window, reason)
 
-            with mock.patch.object(self.s2, "RUNTIME_DIR", temp / "run"), \
+            with mock.patch.object(self.lifecycle, "RUNTIME_DIR",
+                                   temp / "run"), \
                     mock.patch.object(
                         self.teardown, "persist_return_reason", wrapped):
                 result = self.s2._persist_return_reason(
@@ -942,7 +950,7 @@ class RunLiveLifecycleTest(unittest.TestCase):
 
         powerkey = FakePowerkeyModule(discover)
         with tempfile.TemporaryDirectory() as temp_dir:
-            status, _, context = run_live_scenario(
+            status, _, _ = run_live_scenario(
                 temp_dir, powerkey=powerkey,
                 powerkey_readable=lambda row: True)
         self.assertTrue(status["ok"])

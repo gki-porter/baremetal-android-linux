@@ -14,7 +14,6 @@ state.  ``--dry-run`` performs zero filesystem writes.
 """
 import argparse
 import json
-import math
 import os
 import re
 import signal
@@ -387,7 +386,6 @@ def _parse_lmh_value(raw):
 def _lmh_directories(root):
     """Locate lmh-stats directories without following symlinks into /sys writes."""
     candidates = []
-    bases = []
     soc = _root_join(root, 'sys/devices/platform/soc')
     dev = _root_join(root, 'sys/bus/platform/devices')
     kern = _root_join(root, 'sys/kernel')
@@ -1446,7 +1444,6 @@ class DynfreqController:
         if sample.get('gpufaults_vec') is None:
             hard.append('GPUFAULTS_UNAVAILABLE')
         else:
-            vec = sample['gpufaults_vec']
             delta = sample.get('gpufaults_delta')
             if delta is not None and any(v > 0 for v in delta):
                 hard.append('GPU_FAULT_INCREMENT')
@@ -2050,7 +2047,7 @@ def run_experiment(root, status_path, args, *, clock=time.monotonic,
         return _experiment_refusal_branch(
             root, status_path, args, profile, lease, dry_run,
             controller, baseline_sample, refusal)
-    opp_errors, opp_tables = validate_profile_opp(root, profile)
+    opp_errors = validate_profile_opp(root, profile)[0]
     if opp_errors:
         return _experiment_refusal_branch(
             root, status_path, args, profile, lease, dry_run,

@@ -10,7 +10,6 @@ import io
 import json
 import os
 import shutil
-import stat
 import struct
 import subprocess
 import sys
@@ -633,7 +632,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(plan["device_actions"], 0)
         self.assertEqual(plan["mode"], "dry-run")
         self.assertEqual(plan["gates"]["expected_tables_used"], 5)
-        with tempfile.TemporaryDirectory() as temp_dir:
+        with tempfile.TemporaryDirectory():
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 code = runner.main(["--profile", str(REF_PATH), "--dry-run",
@@ -1163,7 +1162,6 @@ class HandoffTest(unittest.TestCase):
             {"ok": True, "owned": True, "active": True}))
         self.assertEqual(handoff.error_summary(ValueError("owned_mount_changed")),
                          {"error": "owned_mount_changed"})
-        window = types.SimpleNamespace(marker="run1", boot_pin="a" * 16)
         directory = handoff.handoff_dir(types.SimpleNamespace(
             marker="run1", boot_pin="a" * 16, pid1_root="/proc/1/root"))
         self.assertEqual(directory.as_posix(),

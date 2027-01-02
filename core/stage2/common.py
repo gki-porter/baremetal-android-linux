@@ -18,11 +18,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import posixpath
 import re
 import stat
 import subprocess
-import time
 
 SCHEMA = 1
 TIMEZONE = "Asia/Shanghai"
@@ -401,9 +399,3 @@ def _run_command(argv, timeout=10, env=None, cwd=None):
             check=False)
     except (OSError, subprocess.SubprocessError):
         return subprocess.CompletedProcess(argv, 127, "", "spawn_failed")
-
-
-_ORIGINAL_FUNCTIONS = {
-    name: value for name, value in list(globals().items())
-    if not name.startswith("__")
-}

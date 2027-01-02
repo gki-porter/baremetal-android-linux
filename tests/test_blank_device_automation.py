@@ -356,10 +356,10 @@ class InitrdBuilderTest(unittest.TestCase):
                 self.assertIn("lib/ld-musl-aarch64.so.1", names)
                 self.assertIn("lib/modules/sample.ko", names)
                 self.assertIn("lib/modules/sub/nested.ko", names)
-                for row_name, _data, fields in rows:
-                    self.assertEqual(fields[2], 0)  # uid
-                    self.assertEqual(fields[3], 0)  # gid
-                    self.assertEqual(fields[5], 0)  # mtime
+                for row in rows:
+                    self.assertEqual(row[2][2], 0)  # uid
+                    self.assertEqual(row[2][3], 0)  # gid
+                    self.assertEqual(row[2][5], 0)  # mtime
                 self.assertEqual([row[0] for row in rows],
                                  sorted([row[0] for row in rows]))
                 self.assertTrue(rows[-1][0] == "TRAILER!!!"
@@ -762,7 +762,7 @@ class DeployM3MetadataTest(unittest.TestCase):
 
     def test_m3_device_probe_requires_device_python_or_local_carrier(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            rc, out, err = self.run_deploy([
+            rc, _out, err = self.run_deploy([
                 "--skip-blobs", "--init-m3",
                 "--m3-out-dir", str(Path(temp_dir) / "m3-out")])
         self.assertNotEqual(rc, 0)

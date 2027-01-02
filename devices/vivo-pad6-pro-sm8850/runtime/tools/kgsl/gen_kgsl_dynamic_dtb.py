@@ -693,7 +693,7 @@ def build_tier2_envelope(baseline: bytes, runs: list[tuple[int, int]],
         gaps = [(merged[i + 1][0] - (merged[i][0] + merged[i][1]), i)
                 for i in range(len(merged) - 1)]
         _gap, idx = min(gaps)
-        a_start, a_size = merged[idx]
+        a_start = merged[idx][0]
         b_start, b_size = merged[idx + 1]
         merged[idx:idx + 2] = [(a_start, (b_start + b_size) - a_start)]
     groups: list[tuple[str, list[tuple[int, int]]]] = []

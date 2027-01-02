@@ -28,10 +28,7 @@ from core.diagnostics import record_diagnostic
 
 from .common import (
     BOOT_SHA_RE,
-    HELPER_ROOT_IN,
     KDE_ROOT,
-    MAX_LOG_LINES,
-    OPTIONAL_SESSION_ROLES,
     PMIC_POWER_MARKERS,
     POWER_KEY_ARM_RETRY_INTERVAL,
     POWER_KEY_SCAN_INTERVAL,
@@ -42,14 +39,12 @@ from .common import (
     SAFE_RETURN_MEMBER,
     SAFE_RETURN_STAGED_IN,
     SCHEMA,
-    TIMEZONE,
     THERMAL_INVALID_LIMIT,
     THERMAL_SAMPLE_INTERVAL,
     Stage2Error,
     _atomic_json,
     _effective_timers,
     _load_launch,
-    _p,
     _require,
     _run_command,
     _sha256_file,
@@ -185,10 +180,9 @@ def _stop_children(children, timeout=3.0):
 def _persist_return_reason(package_root, reason, boot_pin, run_marker,
                            safety_status=None):
     try:
-        helpers = _load_helpers(package_root)
+        _load_helpers(package_root)
         teardown = __import__(
             "core.handoff.teardown_return_fix", fromlist=["*"])
-        del helpers
 
         class _Ops:
             @staticmethod
@@ -353,7 +347,7 @@ def _discover_power_key_rows(powerkey, state, rows, now_mono):
     return rows
 
 
-def _arm_power_key_rows(keys, rows, state, now_mono):
+def _arm_power_key_rows(keys, rows, state, now_mono, node_readable=None):
     armed = getattr(keys, "armed_events", None)
     if isinstance(armed, (list, tuple, set, frozenset)):
         armed_set = set(armed)
@@ -361,12 +355,14 @@ def _arm_power_key_rows(keys, rows, state, now_mono):
     else:
         unarmed = [] if getattr(keys, "fds", None) else list(rows)
     arm_due = now_mono >= state.get("next_arm", 0.0)
+    if node_readable is None:
+        node_readable = _power_key_node_readable
     if rows and unarmed and arm_due:
         state["arm_attempted"] = True
         state["next_arm"] = now_mono + POWER_KEY_ARM_RETRY_INTERVAL
         try:
             keys.arm([
-                dict(row, readable=_power_key_node_readable(row))
+                dict(row, readable=node_readable(row))
                 for row in unarmed
             ])
         except (OSError, ValueError) as exc:
@@ -382,7 +378,8 @@ def _arm_power_key_rows(keys, rows, state, now_mono):
     return rows
 
 
-def _power_key_snapshot(powerkey, keys, state, now_mono):
+def _power_key_snapshot(powerkey, keys, state, now_mono,
+                        node_readable=None):
     """Discover and arm late-arriving power-key nodes on a bounded cadence.
 
     Existing FDs are never closed or reopened: only newly discovered paths
@@ -397,7 +394,8 @@ def _power_key_snapshot(powerkey, keys, state, now_mono):
     rows = _discover_power_key_rows(powerkey, state, rows, now_mono)
     if rows:
         state["rows"] = rows
-    return _arm_power_key_rows(keys, rows, state, now_mono)
+    return _arm_power_key_rows(
+        keys, rows, state, now_mono, node_readable=node_readable)
 
 
 def _thermal_unavailable_verdict(status, error=None, failures=0,
@@ -636,7 +634,11 @@ def build_plan(package_root, mode, launch, run_marker=None,
     return plan
 
 
-def _live_preflight(args, package_root):
+def _dep(ctx, name, default):
+    return ctx.get("deps", {}).get(name, default)
+
+
+def _live_preflight(args, package_root, deps=None):
     _require(sys.platform.startswith("linux"), "linux_only")
     _require(os.geteuid() == 0, "root_required")
     machine = os.uname().machine.lower() if hasattr(os, "uname") else ""
@@ -669,6 +671,7 @@ def _live_preflight(args, package_root):
     return {
         "args": args,
         "package_root": package_root,
+        "deps": dict(deps or ()),
         "launch": launch,
         "boot_pin": boot_pin,
         "run_marker": run_marker,
@@ -691,12 +694,14 @@ def _live_preflight(args, package_root):
 def _live_mount_phase(ctx):
     detail = ctx["detail"]
     ctx["phase"] = "boot_check"
-    _require(_boot_sha16() == ctx["boot_pin"], "boot_changed")
+    _require(_dep(ctx, "_boot_sha16", _boot_sha16)() == ctx["boot_pin"],
+             "boot_changed")
     ctx["phase"] = "repair_dev_nodes"
-    detail["dev_nodes"] = repair_dev_nodes()
+    detail["dev_nodes"] = _dep(ctx, "repair_dev_nodes", repair_dev_nodes)()
     ctx["phase"] = "mount_plan"
-    mount_plan = build_mount_plan()
-    mount_result = apply_mount_plan(mount_plan)
+    mount_plan = _dep(ctx, "build_mount_plan", build_mount_plan)()
+    mount_result = _dep(ctx, "apply_mount_plan", apply_mount_plan)(
+        mount_plan)
     ctx["owned_mounts"] = list(mount_result.get("owned_mounts", []))
     detail["mounts"] = mount_result
     mount_failures = [
@@ -714,39 +719,47 @@ def _live_services_phase(ctx):
     detail = ctx["detail"]
     launch = ctx["launch"]
     package_root = ctx["package_root"]
+    kde_root = _dep(ctx, "KDE_ROOT", KDE_ROOT)
     ctx["phase"] = "wall_clock"
-    detail["clock"] = apply_wall_clock(launch["host_epoch_utc"])
+    detail["clock"] = _dep(ctx, "apply_wall_clock", apply_wall_clock)(
+        launch["host_epoch_utc"])
     ctx["phase"] = "runtime_staging"
-    detail["staging"] = stage_runtime_files(package_root)
+    detail["staging"] = _dep(ctx, "stage_runtime_files", stage_runtime_files)(
+        package_root)
     ctx["phase"] = "load_helpers"
-    helpers = _load_helpers(package_root)
+    helpers = _dep(ctx, "_load_helpers", _load_helpers)(package_root)
     ctx["helpers"] = helpers
     ctx["profile"] = helpers["profile"]
     ctx["phase"] = "chroot_python"
-    python_bin = _resolve_python_in_chroot(KDE_ROOT)
+    python_bin = _dep(ctx, "_resolve_python_in_chroot",
+                      _resolve_python_in_chroot)(kde_root)
     ctx["python_bin"] = python_bin
     _require(python_bin is not None, "chroot_python_missing")
-    preload = _select_preload(KDE_ROOT)
-    session_env = _session_env(KDE_ROOT, preload)
+    preload = _dep(ctx, "_select_preload", _select_preload)(kde_root)
+    session_env = _dep(ctx, "_session_env", _session_env)(kde_root, preload)
     ctx["session_env"] = session_env
     ctx["phase"] = "start_audio"
-    detail["audio"] = _start_audio(KDE_ROOT, python_bin, session_env,
-                                   ctx["children"])
+    detail["audio"] = _dep(ctx, "_start_audio", _start_audio)(
+        kde_root, python_bin, session_env, ctx["children"])
     ctx["phase"] = "start_connectivity"
-    detail["connectivity"] = _start_connectivity(
-        KDE_ROOT, session_env, ctx["children"])
+    detail["connectivity"] = _dep(
+        ctx, "_start_connectivity", _start_connectivity)(
+        kde_root, session_env, ctx["children"])
     ctx["phase"] = "start_sensors"
-    detail["sensors"] = _start_sensors(KDE_ROOT, session_env, ctx["children"])
+    detail["sensors"] = _dep(ctx, "_start_sensors", _start_sensors)(
+        kde_root, session_env, ctx["children"])
     ctx["phase"] = "start_dynfreq"
-    detail["dynfreq"] = _start_dynfreq(
-        KDE_ROOT, python_bin, session_env, ctx["children"])
+    detail["dynfreq"] = _dep(ctx, "_start_dynfreq", _start_dynfreq)(
+        kde_root, python_bin, session_env, ctx["children"])
     ctx["phase"] = "start_bridges"
-    detail["bridges"] = _start_bridges(KDE_ROOT, session_env, ctx["children"])
+    detail["bridges"] = _dep(ctx, "_start_bridges", _start_bridges)(
+        kde_root, session_env, ctx["children"])
 
 
 def _live_arm_phase(ctx):
     detail = ctx["detail"]
     helpers = ctx["helpers"]
+    kde_root = _dep(ctx, "KDE_ROOT", KDE_ROOT)
     ctx["phase"] = "arm_powerkeys"
     powerkey = helpers["powerkey"]
     thermal = helpers["thermal"]
@@ -754,7 +767,7 @@ def _live_arm_phase(ctx):
     ctx["thermal"] = thermal
     try:
         keys_found = powerkey.discover_power_keys()
-        dpms = powerkey.DpmsControl(KDE_ROOT)
+        dpms = powerkey.DpmsControl(kde_root)
         pkeys = powerkey.PowerKeys(
             keys_found, allow_empty=True, dpms=dpms)
         pkeys.activate()
@@ -791,20 +804,20 @@ def _live_arm_phase(ctx):
             failures=0, return_required=True)
         raise Stage2Error("thermal_guard_unavailable") from None
     ctx["phase"] = "start_session"
-    detail["session"] = _start_session(
-        KDE_ROOT, ctx["python_bin"], ctx["session_env"], ctx["children"])
+    detail["session"] = _dep(ctx, "_start_session", _start_session)(
+        kde_root, ctx["python_bin"], ctx["session_env"], ctx["children"])
     ctx["started_mono"] = time.monotonic()
-    ctx["started_up"] = _uptime()
+    ctx["started_up"] = _dep(ctx, "_uptime", _uptime)()
     ctx["last_thermal"] = 0.0
     ctx["thermal_failures"] = 0
     ctx["missing_ticks"] = 0
 
 
 def _live_check_boot_and_return(ctx):
-    if _boot_sha16() != ctx["boot_pin"]:
+    if _dep(ctx, "_boot_sha16", _boot_sha16)() != ctx["boot_pin"]:
         ctx["detail"]["failure"] = "boot_changed"
         return "stage2_failure"
-    if _return_requested():
+    if _dep(ctx, "_return_requested", _return_requested)():
         return "local_return_request"
     return None
 
@@ -815,7 +828,7 @@ def _live_powerkey_tick(ctx, now_mono):
         return None
     detail = ctx["detail"]
     try:
-        rows = _power_key_snapshot(
+        rows = _dep(ctx, "_power_key_snapshot", _power_key_snapshot)(
             ctx["powerkey"], pkeys, ctx["power_state"], now_mono)
         detail["powerkeys"] = {
             "armed_events": list(getattr(pkeys, "armed_events", [])),
@@ -886,7 +899,8 @@ def _live_thermal_tick(ctx, now_mono, up):
     ctx["last_thermal"] = now_mono
     try:
         zones = ctx["thermal"].scan_thermal_zones()
-        verdict = tg.sample(zones, _read_battery_temp_c())
+        verdict = tg.sample(
+            zones, _dep(ctx, "_read_battery_temp_c", _read_battery_temp_c)())
         if not _thermal_verdict_fresh(verdict):
             raise ValueError("thermal_no_valid_zones")
         _live_record_thermal_success(ctx, up, verdict)
@@ -934,7 +948,8 @@ def _live_write_heartbeat(ctx, now_mono, up):
     pkeys = ctx["pkeys"]
     thermal_state = ctx["thermal_state"]
     timers = ctx["timers"]
-    _write_heartbeat(KDE_ROOT, {
+    _dep(ctx, "_write_heartbeat", _write_heartbeat)(
+        _dep(ctx, "KDE_ROOT", KDE_ROOT), {
         "schema": 1,
         "run_marker": ctx["run_marker"],
         "boot_sha16": ctx["boot_pin"],
@@ -966,7 +981,7 @@ def _live_supervise(ctx):
     ctx["phase"] = "supervise"
     while True:
         now_mono = time.monotonic()
-        up = _uptime()
+        up = _dep(ctx, "_uptime", _uptime)()
         ctx["phase"] = "supervise_boot_check"
         reason = _live_check_boot_and_return(ctx)
         if reason is None:
@@ -1015,8 +1030,9 @@ def _live_record_failure(ctx, exc):
 def _live_finalize(ctx):
     detail = ctx["detail"]
     try:
-        detail["teardown"] = _safe_return(
-            ctx["package_root"], KDE_ROOT, ctx["reason"], ctx["boot_pin"],
+        detail["teardown"] = _dep(ctx, "_safe_return", _safe_return)(
+            ctx["package_root"], _dep(ctx, "KDE_ROOT", KDE_ROOT),
+            ctx["reason"], ctx["boot_pin"],
             ctx["run_marker"], ctx["children"], ctx["pkeys"],
             ctx["owned_mounts"], ctx["thermal_state"])
     except BaseException as exc:
@@ -1046,17 +1062,19 @@ def _live_finalize(ctx):
         detail["teardown_failure"] = "teardown_failed"
         detail.setdefault("failure", "teardown_failed")
     status["ok"] = bool(ctx["run_ok"] and teardown_ok)
-    status["finished_up"] = round(_uptime(), 3)
+    status["finished_up"] = round(_dep(ctx, "_uptime", _uptime)(), 3)
     status["detail"] = detail
     try:
-        _atomic_json(RUNTIME_DIR / "stage2-status.json", status)
+        _atomic_json(
+            _dep(ctx, "RUNTIME_DIR", RUNTIME_DIR) / "stage2-status.json",
+            status)
     except (OSError, Stage2Error):
         pass
 
 
-def run_live(args, package_root):
+def run_live(args, package_root, deps=None):
     """Execute the Stage 2 orchestrator on the native Linux device."""
-    ctx = _live_preflight(args, package_root)
+    ctx = _live_preflight(args, package_root, deps)
     try:
         _live_mount_phase(ctx)
         _live_services_phase(ctx)
@@ -1128,9 +1146,3 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-
-_ORIGINAL_FUNCTIONS = {
-    name: value for name, value in list(globals().items())
-    if not name.startswith("__")
-}

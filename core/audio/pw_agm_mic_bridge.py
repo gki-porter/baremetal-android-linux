@@ -569,7 +569,7 @@ class MicBridge:
         return None
 
     def maybe_set_default_source(self):
-        rc, out = self.pulse(['set-default-source', self.a.source_name])
+        rc = self.pulse(['set-default-source', self.a.source_name])[0]
         self.log('MIC_SET_DEFAULT_SOURCE rc=%s' % rc)
         self.pulse(['set-source-mute', self.a.source_name, '0'])
 

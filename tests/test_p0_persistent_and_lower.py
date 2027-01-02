@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import importlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,8 @@ from unittest import mock
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 STAGE2_PATH = ROOT / "core" / "stage2" / "native_local_stage2.py"
 RAW_USERDATA = "/dev/block/by-name/userdata"
 MAPPERS = "/dev/mapper/m3_data_rw"
@@ -29,6 +32,12 @@ def load_stage2(name):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def load_component(name):
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    return importlib.import_module("core.stage2." + name)
 
 
 def make_block_stat(major, minor):
@@ -99,6 +108,8 @@ def planned_mount_runner(calls, mount_table, counter):
 class PersistentMountSafetyTest(unittest.TestCase):
     def setUp(self):
         self.s2 = load_stage2("bml_stage2_p0_mount_under_test")
+        self.mounts = load_component("mounts")
+        self.lifecycle = load_component("lifecycle")
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.lower = self.root / "kde_lower"
@@ -114,34 +125,62 @@ class PersistentMountSafetyTest(unittest.TestCase):
             "overlay_work": self.root / "work",
             "persist_home": self.persist_root / "home" / "root",
         }
+        # Tests inject the device-mapper probe result instead of reading a
+        # host-dependent sysfs block entry (also invalid on Windows).
+        self.fake_sys_dev = self.root / "fake-sys" / "dev" / "block"
+        self.fake_sys_class = self.root / "fake-sys" / "class" / "block"
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def _build(self, persist_devices=None, mounts=None):
+    def _build(self, persist_devices=None, mounts=None,
+               kde_rootfs_candidates=(), lower=None,
+               sys_dev_root=None, sys_class_block=None,
+               dm_result=("m3_data_rw", "dm")):
         kwargs = dict(
             kde_root=self.paths["kde_root"],
-            lower=self.paths["lower"],
+            lower=lower if lower is not None else self.paths["lower"],
             persist_root=self.paths["persist_root"],
             overlay_upper=self.paths["overlay_upper"],
             overlay_work=self.paths["overlay_work"],
             persist_home=self.paths["persist_home"],
-            kde_rootfs_candidates=(),
+            kde_rootfs_candidates=kde_rootfs_candidates,
+            sys_dev_root=(self.fake_sys_dev if sys_dev_root is None
+                          else sys_dev_root),
+            sys_class_block=(self.fake_sys_class
+                             if sys_class_block is None
+                             else sys_class_block),
         )
         if persist_devices is not None:
             kwargs["persist_devices"] = persist_devices
-        with mock.patch.object(
-                self.s2, "_read_mountinfo", lambda: list(mounts or [])):
+        patches = [mock.patch.object(
+            self.mounts, "_read_mountinfo", lambda: list(mounts or []))]
+        if dm_result is not None:
+            patches.append(mock.patch.object(
+                self.mounts, "_dm_mapping_name",
+                lambda *a, **k: dm_result))
+        with contextlib.ExitStack() as stack:
+            for patcher in patches:
+                stack.enter_context(patcher)
             return self.s2.build_mount_plan(**kwargs)
 
-    def _apply(self, plan, mounts=None):
+    def _apply(self, plan, mounts=None, dm_result=("m3_data_rw", "dm"),
+               stats=None):
         calls = []
         table = {}
         counter = iter(range(100, 200))
         runner = planned_mount_runner(calls, table, counter)
-        result = self.s2.apply_mount_plan(
-            plan, run=runner,
-            mounts_reader=lambda: list(table.values()))
+        if mounts is not None:
+            for entry in mounts:
+                table[entry["target"]] = dict(entry)
+        if stats is None:
+            stats = {MAPPERS: make_block_stat(253, 0)}
+        with PathStatPatcher(stats), mock.patch.object(
+                self.mounts, "_dm_mapping_name",
+                lambda *a, **k: dm_result):
+            result = self.s2.apply_mount_plan(
+                plan, run=runner,
+                mounts_reader=lambda: list(table.values()))
         return result, calls, table
 
     def test_default_candidates_never_include_raw_userdata(self):
@@ -160,6 +199,7 @@ class PersistentMountSafetyTest(unittest.TestCase):
         self.assertEqual(op["action"], "mount")
         self.assertEqual(op["source"], MAPPERS)
         self.assertTrue(op["verified_mapping"])
+        self.assertEqual(op["identity_state"], "verified")
         self.assertNotIn(RAW_USERDATA, json.dumps(plan))
         self.assertEqual(op["candidates"], [MAPPERS])
 
@@ -232,7 +272,7 @@ class PersistentMountSafetyTest(unittest.TestCase):
         # A device-mapper name mismatch is rejected as well.
         with PathStatPatcher({MAPPERS: make_block_stat(253, 0)}), \
                 mock.patch.object(
-                    self.s2, "_dm_mapping_name",
+                    self.mounts, "_dm_mapping_name",
                     lambda *a, **k: ("other_map", "dm")):
             probe = self.s2._probe_persist_mapping(
                 MAPPERS,
@@ -242,6 +282,7 @@ class PersistentMountSafetyTest(unittest.TestCase):
         self.assertFalse(probe["ok"])
         self.assertEqual(probe["status"], "identity_mismatch")
         self.assertEqual(probe["reason"], "dm_name_mismatch")
+        self.assertEqual(probe["identity_state"], "mismatch")
 
     def test_existing_mount_with_unknown_or_raw_source_fails_closed(self):
         stats = {MAPPERS: make_block_stat(253, 0)}
@@ -275,6 +316,7 @@ class PersistentMountSafetyTest(unittest.TestCase):
                 "target": self.persist_root.as_posix(),
                 "action": "mount",
                 "verified_mapping": True,
+                "identity_state": "verified",
             }],
         }
         result, calls, _table = self._apply(plan)
@@ -283,10 +325,339 @@ class PersistentMountSafetyTest(unittest.TestCase):
         self.assertEqual(result["operations"][0]["reason"],
                          "persistent_device_forbidden")
 
+    def test_forged_plan_with_unverified_mapping_is_refused_at_execution(self):
+        cases = [
+            (action, verified_mapping, identity_state)
+            for action in ("mount", "skip")
+            for verified_mapping, identity_state in (
+                (False, "unverifiable"),
+                (True, "unverifiable"),
+                (True, None),
+            )
+        ]
+        for action, verified_mapping, identity_state in cases:
+            with self.subTest(action=action,
+                              verified_mapping=verified_mapping,
+                              identity_state=identity_state):
+                operation = {
+                    "id": "persistent_ext4_mount",
+                    "required": True,
+                    "fstype": "ext4",
+                    "source": MAPPERS,
+                    "options": "rw,noatime",
+                    "target": self.persist_root.as_posix(),
+                    "action": action,
+                    "verified_mapping": verified_mapping,
+                }
+                if identity_state is not None:
+                    operation["identity_state"] = identity_state
+                plan = {
+                    "kde_root": self.kde_root.as_posix(),
+                    "home_target": (self.kde_root / "root").as_posix(),
+                    "persistent_ext4": self.persist_root.as_posix(),
+                    "operations": [operation],
+                }
+                result, calls, _table = self._apply(plan)
+                self.assertFalse(result["ok"])
+                self.assertEqual(calls, [])
+                self.assertEqual(
+                    result["operations"][0]["reason"],
+                    "persistent_mapping_unverified")
+
+    def test_tri_state_identity_verified_mismatch_and_unverifiable(self):
+        stats = {MAPPERS: make_block_stat(253, 0)}
+        with PathStatPatcher(stats), mock.patch.object(
+                self.mounts, "_dm_mapping_name",
+                lambda *a, **k: ("m3_data_rw", "dm")):
+            verified = self.s2._probe_persist_mapping(
+                MAPPERS, raw_userdata=self.root / "absent-userdata",
+                sys_dev_root=self.fake_sys_dev,
+                sys_class_block=self.fake_sys_class)
+        self.assertTrue(verified["ok"])
+        self.assertEqual(verified["status"], "block_device")
+        self.assertEqual(verified["identity_state"], "verified")
+        self.assertEqual(verified["dm_state"], "dm")
+        self.assertEqual(verified["dm_name"], "m3_data_rw")
+
+        with PathStatPatcher(stats), mock.patch.object(
+                self.mounts, "_dm_mapping_name",
+                lambda *a, **k: ("other_map", "dm")):
+            mismatch = self.s2._probe_persist_mapping(
+                MAPPERS, raw_userdata=self.root / "absent-userdata",
+                sys_dev_root=self.fake_sys_dev,
+                sys_class_block=self.fake_sys_class)
+        with PathStatPatcher(stats), mock.patch.object(
+                self.mounts, "_dm_mapping_name",
+                lambda *a, **k: (None, "not_dm")):
+            not_dm = self.s2._probe_persist_mapping(
+                MAPPERS, raw_userdata=self.root / "absent-userdata",
+                sys_dev_root=self.fake_sys_dev,
+                sys_class_block=self.fake_sys_class)
+        with PathStatPatcher(stats), mock.patch.object(
+                self.mounts, "_dm_mapping_name",
+                lambda *a, **k: (None, "unavailable")):
+            unverifiable = self.s2._probe_persist_mapping(
+                MAPPERS, raw_userdata=self.root / "absent-userdata",
+                sys_dev_root=self.fake_sys_dev,
+                sys_class_block=self.fake_sys_class)
+        self.assertFalse(mismatch["ok"])
+        self.assertEqual(mismatch["status"], "identity_mismatch")
+        self.assertEqual(mismatch["identity_state"], "mismatch")
+        self.assertEqual(mismatch["reason"], "dm_name_mismatch")
+        self.assertFalse(not_dm["ok"])
+        self.assertEqual(not_dm["status"], "identity_mismatch")
+        self.assertEqual(not_dm["identity_state"], "mismatch")
+        self.assertEqual(not_dm["reason"], "not_device_mapper")
+        self.assertFalse(unverifiable["ok"])
+        self.assertEqual(unverifiable["status"],
+                         "identity_unverifiable")
+        self.assertEqual(unverifiable["identity_state"], "unverifiable")
+        self.assertEqual(unverifiable["dm_state"], "unavailable")
+        self.assertEqual(unverifiable["reason"],
+                         "dm_mapping_unavailable")
+
+    def test_dm_unavailable_blocks_persistence_reads_and_writes(self):
+        stats = {MAPPERS: make_block_stat(253, 0)}
+        with PathStatPatcher(stats):
+            plan = self._build(dm_result=(None, "unavailable"))
+        op = plan["operations"][0]
+        self.assertEqual(op["action"], "blocked")
+        self.assertEqual(op["current"], "device_identity_unverifiable")
+        self.assertEqual(op["identity_state"], "unverifiable")
+        self.assertFalse(op["verified_mapping"])
+        self.assertIsNone(op["source"])
+        result, calls, _table = self._apply(plan)
+        self.assertFalse(result["ok"])
+        self.assertEqual(calls, [])
+        self.assertEqual(result["operations"][0]["reason"],
+                         "device_identity_unverifiable")
+
+        # Even an already-visible ext4 mount must not be accepted or written
+        # when the identity cannot be verified.
+        mounts = [{
+            "target": self.persist_root.as_posix(),
+            "mount_id": "11", "fstype": "ext4", "source": MAPPERS,
+        }]
+        with PathStatPatcher(stats):
+            mounted_plan = self._build(
+                mounts=mounts, dm_result=(None, "unavailable"))
+        mounted_op = mounted_plan["operations"][0]
+        self.assertEqual(mounted_op["action"], "blocked")
+        self.assertEqual(mounted_op["current"], "mounted_source_unverified")
+        self.assertFalse(mounted_op["verified_mapping"])
+        result, calls, _table = self._apply(mounted_plan)
+        self.assertFalse(result["ok"])
+        self.assertEqual(calls, [])
+
+    def test_persist_image_is_checked_only_after_persist_mount(self):
+        self.persist_root.mkdir(parents=True, exist_ok=True)
+        image = self.persist_root / "kde-rootfs.img"
+        image.write_bytes(b"EXT4-IMAGE-FIXTURE")
+        lower = self.root / "missing-lower"
+        stats = {MAPPERS: make_block_stat(253, 0)}
+        with PathStatPatcher(stats):
+            plan = self._build(
+                kde_rootfs_candidates=(str(image),), lower=lower)
+        by_id = {op["id"]: op for op in plan["operations"]}
+        self.assertEqual(by_id["persistent_ext4_mount"]["action"], "mount")
+        self.assertTrue(by_id["persistent_ext4_mount"]["verified_mapping"])
+        self.assertEqual(by_id["kde_lower_loop_mount"]["action"], "deferred")
+        self.assertEqual(by_id["kde_lower_loop_mount"]["current"],
+                         "awaiting_persist_mount")
+        self.assertIsNone(by_id["kde_lower_loop_mount"]["source"])
+        self.assertEqual(by_id["overlay_mount"]["action"], "deferred")
+
+        calls = []
+        table = {}
+        runner = planned_mount_runner(calls, table, iter(range(100, 200)))
+        with PathStatPatcher(stats), mock.patch.object(
+                self.mounts, "_dm_mapping_name",
+                lambda *a, **k: ("m3_data_rw", "dm")):
+            result = self.s2.apply_mount_plan(
+                plan, run=runner, mounts_reader=lambda: list(table.values()))
+        self.assertTrue(result["ok"], result)
+        mount_calls = [argv for argv in calls if argv and argv[0] == "mount"]
+        self.assertGreaterEqual(len(mount_calls), 4)
+        self.assertEqual(Path(mount_calls[0][-1]), self.persist_root)
+        loop_indexes = [
+            index for index, argv in enumerate(mount_calls)
+            if str(image) in argv
+        ]
+        self.assertEqual(len(loop_indexes), 1)
+        self.assertGreater(loop_indexes[0], 0)
+        self.assertIn("loop,ro", mount_calls[loop_indexes[0]])
+        records = {record["id"]: record for record in result["operations"]}
+        self.assertEqual(records["kde_lower_loop_mount"]["action"], "mount")
+        self.assertEqual(records["overlay_mount"]["action"], "mount")
+        self.assertTrue(records["kde_lower_loop_mount"]["ok"])
+
+    def test_persist_mount_failure_prevents_internal_image_access(self):
+        self.persist_root.mkdir(parents=True, exist_ok=True)
+        image = self.persist_root / "kde-rootfs.img"
+        image.write_bytes(b"EXT4-IMAGE-FIXTURE")
+        lower = self.root / "missing-lower"
+        stats = {MAPPERS: make_block_stat(253, 0)}
+        with PathStatPatcher(stats):
+            plan = self._build(
+                kde_rootfs_candidates=(str(image),), lower=lower)
+        calls = []
+
+        def failing_runner(argv, timeout=15):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 1, "", "mount boom")
+
+        with PathStatPatcher(stats), mock.patch.object(
+                self.mounts, "_dm_mapping_name",
+                lambda *a, **k: ("m3_data_rw", "dm")):
+            result = self.s2.apply_mount_plan(
+                plan, run=failing_runner, mounts_reader=lambda: [])
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(Path(calls[0][-1]), self.persist_root)
+        self.assertNotIn(str(image), " ".join(" ".join(c) for c in calls))
+        self.assertEqual(result["operations"][-1]["reason"],
+                         "mount_failed")
+
+    def test_missing_internal_image_blocks_after_persist_mount(self):
+        lower = self.root / "missing-lower"
+        image = self.persist_root / "kde-rootfs.img"
+        stats = {MAPPERS: make_block_stat(253, 0)}
+        with PathStatPatcher(stats):
+            plan = self._build(
+                kde_rootfs_candidates=(str(image),), lower=lower)
+        calls = []
+        table = {}
+        runner = planned_mount_runner(calls, table, iter(range(100, 200)))
+        with PathStatPatcher(stats), mock.patch.object(
+                self.mounts, "_dm_mapping_name",
+                lambda *a, **k: ("m3_data_rw", "dm")):
+            result = self.s2.apply_mount_plan(
+                plan, run=runner, mounts_reader=lambda: list(table.values()))
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(Path(calls[0][-1]), self.persist_root)
+        lower_records = [
+            record for record in result["operations"]
+            if record["id"] == "kde_lower_loop_mount"
+        ]
+        self.assertEqual(len(lower_records), 1)
+        self.assertEqual(lower_records[0]["reason"],
+                         "lower_missing")
+
+    def test_apply_rechecks_dm_identity_at_execution_time(self):
+        stats = {MAPPERS: make_block_stat(253, 0)}
+        with PathStatPatcher(stats):
+            plan = self._build(dm_result=("m3_data_rw", "dm"))
+        op = plan["operations"][0]
+        self.assertEqual(op["action"], "mount")
+        self.assertTrue(op["verified_mapping"])
+        self.assertEqual(op["identity_state"], "verified")
+
+        for dm_result, expected_state in (
+                ((None, "unavailable"), "unverifiable"),
+                (("other_map", "dm"), "mismatch"),
+                ((None, "not_dm"), "mismatch")):
+            with self.subTest(dm_result=dm_result):
+                result, calls, _table = self._apply(
+                    plan, dm_result=dm_result, stats=stats)
+                self.assertFalse(result["ok"])
+                self.assertEqual(calls, [])
+                self.assertEqual(result["operations"][0]["reason"],
+                                 "persistent_identity_recheck_failed")
+                self.assertEqual(
+                    result["operations"][0]["identity_state"],
+                    expected_state)
+                self.assertEqual(result["operations"][0]["dm_state"],
+                                 dm_result[1])
+                self.assertEqual(len(result["operations"]), 1)
+
+    def test_phase2_blocks_when_persist_missing_from_mountinfo_after_mount_or_skip(self):
+        self.paths["persist_root"].mkdir(parents=True, exist_ok=True)
+        image = self.paths["persist_root"] / "kde-rootfs.img"
+        image.write_bytes(b"EXT4-IMAGE-FIXTURE")
+        lower = self.root / "missing-lower"
+        stats = {MAPPERS: make_block_stat(253, 0)}
+        calls = []
+
+        def zero_runner(argv, timeout=15):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with PathStatPatcher(stats):
+            mount_plan = self._build(
+                kde_rootfs_candidates=(str(image),), lower=lower)
+        self.assertEqual(mount_plan["operations"][0]["action"], "mount")
+
+        # Mount returns 0 but never appears in mountinfo.
+        with PathStatPatcher(stats), mock.patch.object(
+                self.mounts, "_dm_mapping_name",
+                lambda *a, **k: ("m3_data_rw", "dm")):
+            result = self.s2.apply_mount_plan(
+                mount_plan, run=zero_runner, mounts_reader=lambda: [])
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(Path(calls[0][-1]), self.paths["persist_root"])
+        self.assertNotIn(str(image), json.dumps(calls))
+        self.assertNotIn("kde_lower_loop_mount",
+                         [item["id"] for item in result["operations"]])
+
+        # Mount returns 0 and is captured, then the mount disappears before
+        # phase 2 starts.
+        persist_target = self.paths["persist_root"].as_posix()
+        captured = [{
+            "target": persist_target, "mount_id": "120",
+            "fstype": "ext4", "source": MAPPERS,
+        }]
+        responses = [captured, []]
+
+        def disappearing_reader():
+            return responses.pop(0) if responses else []
+
+        calls[:] = []
+        with PathStatPatcher(stats), mock.patch.object(
+                self.mounts, "_dm_mapping_name",
+                lambda *a, **k: ("m3_data_rw", "dm")):
+            result = self.s2.apply_mount_plan(
+                mount_plan, run=zero_runner,
+                mounts_reader=disappearing_reader)
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("persist_mount_missing_before_rootfs",
+                      [item.get("reason") for item in result["operations"]])
+        self.assertNotIn(str(image), json.dumps(calls))
+        self.assertNotIn("kde_lower_loop_mount",
+                         [item["id"] for item in result["operations"]])
+
+        # A plan that was "skip" at T0 is blocked if the mount is gone at T2.
+        persist_entry = {
+            "target": persist_target, "mount_id": "11",
+            "fstype": "ext4", "source": MAPPERS,
+        }
+        with PathStatPatcher(stats):
+            skip_plan = self._build(
+                mounts=[persist_entry],
+                kde_rootfs_candidates=(str(image),), lower=lower)
+        self.assertEqual(skip_plan["operations"][0]["action"], "skip")
+        calls[:] = []
+        with PathStatPatcher(stats), mock.patch.object(
+                self.mounts, "_dm_mapping_name",
+                lambda *a, **k: ("m3_data_rw", "dm")):
+            result = self.s2.apply_mount_plan(
+                skip_plan, run=zero_runner, mounts_reader=lambda: [])
+        self.assertFalse(result["ok"])
+        self.assertEqual(calls, [])
+        self.assertIn("persist_mount_missing_before_rootfs",
+                      [item.get("reason") for item in result["operations"]])
+        self.assertNotIn("kde_lower_loop_mount",
+                         [item["id"] for item in result["operations"]])
+        self.assertNotIn(str(image), json.dumps(result))
+
 
 class KdeLowerValidationTest(unittest.TestCase):
     def setUp(self):
         self.s2 = load_stage2("bml_stage2_p0_lower_under_test")
+        self.mounts = load_component("mounts")
+        self.lifecycle = load_component("lifecycle")
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.kde_root = self.root / "kde_root"
@@ -313,13 +684,13 @@ class KdeLowerValidationTest(unittest.TestCase):
         fake_probe = {
             "ok": True, "status": "block_device", "path": MAPPERS,
             "resolved": MAPPERS, "dm_name": "m3_data_rw",
-            "dm_state": "dm",
+            "dm_state": "dm", "identity_state": "verified",
         }
         with mock.patch.object(
-                self.s2, "_probe_persist_mapping",
+                self.mounts, "_probe_persist_mapping",
                 lambda candidate, **kw: dict(fake_probe)), \
                 mock.patch.object(
-                    self.s2, "_read_mountinfo",
+                    self.mounts, "_read_mountinfo",
                     lambda: list(mounts)):
             return self.s2.build_mount_plan(**kwargs)
 
@@ -404,8 +775,13 @@ class KdeLowerValidationTest(unittest.TestCase):
             }
         }
         runner = planned_mount_runner(calls, table, iter(range(100, 140)))
-        result = self.s2.apply_mount_plan(
-            plan_image, run=runner, mounts_reader=lambda: list(table.values()))
+        with PathStatPatcher({MAPPERS: make_block_stat(253, 0)}), \
+                mock.patch.object(
+                    self.mounts, "_dm_mapping_name",
+                    lambda *a, **k: ("m3_data_rw", "dm")):
+            result = self.s2.apply_mount_plan(
+                plan_image, run=runner,
+                mounts_reader=lambda: list(table.values()))
         self.assertTrue(result["ok"], result)
         self.assertTrue(any("-t" in argv and "loop,ro" in argv
                             and str(image) in argv for argv in calls))
@@ -448,23 +824,25 @@ class KdeLowerValidationTest(unittest.TestCase):
         started = []
         runtime_dir = self.root / "run"
         with mock.patch.object(sys, "platform", "linux"), \
-                mock.patch.object(self.s2.os, "geteuid",
+                mock.patch.object(self.lifecycle.os, "geteuid",
                                   lambda: 0, create=True), \
                 mock.patch.object(
-                    self.s2.os, "uname",
+                    self.lifecycle.os, "uname",
                     lambda: types.SimpleNamespace(machine="aarch64"),
                     create=True), \
                 mock.patch.object(
-                    self.s2, "_boot_sha16", lambda *a, **k: "a" * 16), \
-                mock.patch.object(self.s2, "_uptime", lambda: 10.0), \
+                    self.lifecycle, "_boot_sha16",
+                    lambda *a, **k: "a" * 16), \
+                mock.patch.object(self.lifecycle, "_uptime", lambda: 10.0), \
                 mock.patch.object(
-                    self.s2, "repair_dev_nodes",
+                    self.lifecycle, "repair_dev_nodes",
                     lambda *a, **k: {"ok": True, "repaired": [],
                                      "failed": []}), \
                 mock.patch.object(
-                    self.s2, "build_mount_plan", lambda *a, **k: plan), \
+                    self.lifecycle, "build_mount_plan",
+                    lambda *a, **k: plan), \
                 mock.patch.object(
-                    self.s2, "apply_mount_plan",
+                    self.lifecycle, "apply_mount_plan",
                     lambda *a, **k: {
                         "ok": False, "owned_mounts": [],
                         "operations": [{
@@ -474,13 +852,13 @@ class KdeLowerValidationTest(unittest.TestCase):
                         }],
                     }), \
                 mock.patch.object(
-                    self.s2, "_start_session",
+                    self.lifecycle, "_start_session",
                     lambda *a, **k: started.append(True) or []), \
                 mock.patch.object(
-                    self.s2, "_safe_return",
+                    self.lifecycle, "_safe_return",
                     lambda *a, **k: {"ok": True, "failures": []}), \
-                mock.patch.object(self.s2, "RUNTIME_DIR", runtime_dir), \
-                mock.patch.object(self.s2, "KDE_ROOT", self.kde_root):
+                mock.patch.object(self.lifecycle, "RUNTIME_DIR", runtime_dir), \
+                mock.patch.object(self.lifecycle, "KDE_ROOT", self.kde_root):
             args = types.SimpleNamespace(
                 launch_json=None, manual_return=None,
                 boot_sha16=None, run_marker="lower1")
@@ -490,6 +868,48 @@ class KdeLowerValidationTest(unittest.TestCase):
         self.assertEqual(status["reason"], "mount_plan_failed")
         self.assertIn("lower_empty", status["detail"]["mount_failures"])
         self.assertEqual(status["detail"]["mount_failure"], "lower_empty")
+
+
+class MountHelperArgumentTest(unittest.TestCase):
+    def test_mount_helper_rejects_abbreviated_apply_flag(self):
+        helper_path = (ROOT / "core" / "initrd" / "storage-helpers"
+                       / "m3-mount-existing.py")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            ext4 = bytearray(4096)
+            ext4[1024 + 0x38:1024 + 0x3a] = b"\x53\xef"
+            fake_device = temp / "m3_data_rw"
+            fake_device.write_bytes(bytes(ext4))
+            mount_point = temp / "mnt"
+            mount_point.mkdir()
+            result = subprocess.run(
+                [sys.executable, "-B", str(helper_path),
+                 "--device", str(fake_device),
+                 "--mount-point", str(mount_point),
+                 "--app", "--json"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                encoding="utf-8", errors="replace", timeout=60)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--app", result.stderr)
+            self.assertNotIn("device_node_not_block", result.stderr)
+            self.assertNotIn("M3_MOUNT_EXISTING", result.stdout)
+
+            spec = importlib.util.spec_from_file_location(
+                "bml_m3_mount_abbrev_under_test", str(helper_path))
+            helper = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(helper)
+            with mock.patch.object(
+                    helper, "build_mount_plan",
+                    side_effect=AssertionError("build called")), \
+                    mock.patch.object(
+                        helper, "apply_mount_plan",
+                        side_effect=AssertionError("apply called")):
+                with self.assertRaises(SystemExit) as ctx:
+                    helper.main([
+                        "--device", str(fake_device),
+                        "--mount-point", str(mount_point),
+                        "--app", "--json"])
+            self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == "__main__":

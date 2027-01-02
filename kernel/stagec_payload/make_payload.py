@@ -34,8 +34,8 @@ def parse_fdt(blob: bytes):
     if len(blob) < 40:
         raise ValueError("DTB shorter than header")
     header = struct.unpack_from(">10I", blob, 0)
-    magic, total, off_struct, off_strings, off_rsvmap, version, last_comp, \
-        boot_cpu, size_strings, size_struct = header
+    magic, total, off_struct, off_strings, off_rsvmap, version = header[:6]
+    boot_cpu, size_strings, size_struct = header[7:10]
     if magic != 0xD00DFEED or total != len(blob) or version < 17:
         raise ValueError("invalid DTB header")
     if off_struct + size_struct > total or off_strings + size_strings > total:

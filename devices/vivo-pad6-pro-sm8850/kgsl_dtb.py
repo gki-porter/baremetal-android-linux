@@ -13,7 +13,6 @@ import re
 import struct
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 
@@ -43,10 +42,6 @@ _REPO_ROOT = _HERE.parents[1]
 for _path in (str(_HERE), str(_REPO_ROOT)):
     if _path not in _sys.path:
         _sys.path.insert(0, _path)
-try:
-    from core.orchestrator import gates
-except ImportError:
-    import gates  # type: ignore
 import ledger_parser
 
 
@@ -504,7 +499,6 @@ def collect_local_ledger(system, ko_path, raw_out_path, json_out_path,
     raw_text = None
     loaded = False
     failure = None
-    pre_ok = False
     crash_pre = None
     boot_pre = None
     try:
@@ -512,13 +506,12 @@ def collect_local_ledger(system, ko_path, raw_out_path, json_out_path,
         pre = stock_snapshot(system, expected_kernel)
         ok_pre, bad_pre = snapshot_ok(pre, expected_kernel)
         result["invariants_pre"] = _invariants(pre, ok_pre, bad_pre)
-        pre_ok = ok_pre
         crash_pre = pre.get("CRASH_COUNT")
         boot_pre = pre.get("BOOT_SHA16")
         if not ok_pre:
             raise KgslError("pre_invariants_failed:" + ",".join(bad_pre))
         result["stage"] = "insmod"
-        rc, _out, err = system.run(["insmod", str(ko_path)], timeout=30)
+        rc = system.run(["insmod", str(ko_path)], timeout=30)[0]
         if rc != 0:
             raise KgslError("insmod_failed_rc_" + str(rc))
         loaded = True
