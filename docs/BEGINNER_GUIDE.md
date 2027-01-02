@@ -56,7 +56,7 @@ It checks `python3` and starts the same interactive wizard. Any command-line arg
 ## 4. Sleep/Wake and Safe Return to Android
 
 - **Short power-key press**: screen off/on. Unplugged, `s2idle` suspend and long-duration wake are supported; press the power key again to wake and continue.
-- **Normal safe return**: use the desktop return entry, or let the fail-closed guard return to Stock Android automatically at the cutoff timer (default 1400 s).
+- **Normal safe return**: unplugged daily No-PC mode uses manual return with **no 1400 s session limit**. Whenever you want to switch back to Android, click the desktop return entry to exit cleanly to Stock Android (the 1400 s automatic cutoff applies only to unattended PC test waves).
 - **Emergency recovery**: if the screen is black or unresponsive, **hold the power key for about 10 seconds** to force a hardware reboot. The tablet returns to Stock locked-bootloader Android with no bricking or data loss.
 - If `su` is non-persistent after returning to Android, restore your own legitimate root the same way you did before and rerun `boot-linux.sh`.
 
