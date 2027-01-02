@@ -94,6 +94,7 @@ BareMetal Android Linux 是一个面向锁 Bootloader Android GKI 设备的内�
 - `tools/`：本地 `release.tar` + `release-manifest.json` 打包器、M3 元数据初始化工具、KDE 根文件系统构建脚本、只读固件提取脚本、OTA 校准器与 `pstore` 解码器。
 - `install.py` / `install.bat` / `install.sh`：`v0.5.0` 跨平台小白一键安装器（`--doctor` 体检、默认零写入演练、Fail-Closed `--apply`、`--interactive` 向导、`--json` / 脱敏 `--report`）。
 - `docs/BEGINNER_GUIDE.md` / `docs/BEGINNER_GUIDE_zh.md`：小白 5 分钟图文文字指南。
+- `docs/AI_AGENT_DEPLOY_PROMPT.md` / `docs/AI_AGENT_DEPLOY_PROMPT_zh.md`：直接复制发给 AI Agent（Antigravity / Claude Code / Codex / Cursor 等）的一键部署与自动排错提示词。
 - `docs/evidence/`：脱敏实机运行日志（`vivo-health-check`、26/26 KDE 自动检查、返航后原厂绿锁不变量与异常兜底回执）。
 - `docs/releases/`：版本发布记录（`v0.1.0-preview` 至 `v0.5.0`）。
 
@@ -105,6 +106,7 @@ BareMetal Android Linux 是一个面向锁 Bootloader Android GKI 设备的内�
 
 - **Windows**：直接双击 `install.bat`（或运行 `python install.py --interactive`）。
 - **Linux / macOS**：运行 `./install.sh`。
+- **AI Agent 全自动代办**：不想自己敲命令？直接复制 [AI Agent 小白一键部署提示词](docs/AI_AGENT_DEPLOY_PROMPT_zh.md) 发给你的 AI（内含自动体检与常见报错修复手册）。
 - **只读体检**：`python3 install.py --doctor`（支持 `--lang zh|en`、`--json`、`--report report.json`）。
 - **只读演练**：`python3 install.py --dry-run`（默认模式，绝不写入设备）。
 - **体检通过后部署**：`python3 install.py --apply`（自动发现 `out/release.tar`、`out/kde-rootfs.img`、`out/python-runtime*.tar.*`）。
@@ -166,6 +168,7 @@ cp -r devices/_template-qcom-gki devices/<vendor>-<model>-<soc>
 | 主题 | English | 简体中文 |
 |---|---|---|
 | 小白 5 分钟上手指南（`v0.5.0`） | [docs/BEGINNER_GUIDE.md](docs/BEGINNER_GUIDE.md) | [docs/BEGINNER_GUIDE_zh.md](docs/BEGINNER_GUIDE_zh.md) |
+| AI Agent 一键部署提示词（含报错修复） | [docs/AI_AGENT_DEPLOY_PROMPT.md](docs/AI_AGENT_DEPLOY_PROMPT.md) | [docs/AI_AGENT_DEPLOY_PROMPT_zh.md](docs/AI_AGENT_DEPLOY_PROMPT_zh.md) |
 | 架构与安全设计 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | [docs/ARCHITECTURE_zh.md](docs/ARCHITECTURE_zh.md) |
 | 跨设备与 OTA 移植指南 | [docs/PORTING_GUIDE.md](docs/PORTING_GUIDE.md) | [docs/PORTING_GUIDE_zh.md](docs/PORTING_GUIDE_zh.md) |
 | 硬件支持矩阵 | [docs/HARDWARE_MATRIX.md](docs/HARDWARE_MATRIX.md) | [docs/HARDWARE_MATRIX_zh.md](docs/HARDWARE_MATRIX_zh.md) |

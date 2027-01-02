@@ -7,6 +7,8 @@ English | [简体中文](BEGINNER_GUIDE_zh.md)
 
 ---
 
+> **Want an AI agent to handle everything for you?** Copy and paste the [AI Agent One-Click Deploy Prompt](AI_AGENT_DEPLOY_PROMPT.md) into your AI coding agent (Antigravity, Claude Code, Codex, Cursor, etc.) for guided doctor checks, error fixes, and deployment.
+
 ## 1. Five Preparation Items
 
 | Item | Details |

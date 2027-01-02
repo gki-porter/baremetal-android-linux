@@ -94,6 +94,7 @@ Evidence levels: **L4** = human end-to-end verified on hardware, **L3** = hardwa
 - `tools/`: Local `release.tar` + `release-manifest.json` builder, M3 metadata initializer, KDE rootfs builder, read-only blob extractor, OTA calibrator, and `pstore` decoder.
 - `install.py` / `install.bat` / `install.sh`: `v0.5.0` cross-platform one-click beginner installer (`--doctor`, read-only default dry-run, fail-closed `--apply`, guided `--interactive` wizard, `--json` / redacted `--report`).
 - `docs/BEGINNER_GUIDE.md` / `docs/BEGINNER_GUIDE_zh.md`: 5-minute beginner guides.
+- `docs/AI_AGENT_DEPLOY_PROMPT.md` / `docs/AI_AGENT_DEPLOY_PROMPT_zh.md`: copy-paste AI Agent one-click deployment prompt with built-in error diagnosis and fix playbook.
 - `docs/evidence/`: Sanitized live logs (`vivo-health-check`, 26/26 KDE auto-checks, post-return stock invariants, and fail-closed recovery receipt).
 - `docs/releases/`: Release notes (`v0.1.0-preview` through `v0.5.0`).
 
@@ -105,6 +106,7 @@ Evidence levels: **L4** = human end-to-end verified on hardware, **L3** = hardwa
 
 - **Windows**: double-click `install.bat` (or run `python install.py --interactive`).
 - **Linux / macOS**: run `./install.sh`.
+- **AI Agent One-Click Assist**: prefer an AI coding agent to run checks and fix errors for you? Copy and paste the [AI Agent Deployment Prompt](docs/AI_AGENT_DEPLOY_PROMPT.md) (also in [简体中文](docs/AI_AGENT_DEPLOY_PROMPT_zh.md)).
 - **Read-only doctor**: `python3 install.py --doctor` (`--lang zh|en`, `--json`, `--report report.json`).
 - **Read-only plan**: `python3 install.py --dry-run` (the default mode; never writes to the device).
 - **Deploy after checks pass**: `python3 install.py --apply` (auto-discovers `out/release.tar`, `out/kde-rootfs.img`, `out/python-runtime*.tar.*`).
@@ -166,6 +168,7 @@ See [docs/PORTING_GUIDE.md](docs/PORTING_GUIDE.md) for details.
 | Topic | English | 简体中文 |
 |---|---|---|
 | 5-Minute Beginner Guide (`v0.5.0`) | [docs/BEGINNER_GUIDE.md](docs/BEGINNER_GUIDE.md) | [docs/BEGINNER_GUIDE_zh.md](docs/BEGINNER_GUIDE_zh.md) |
+| AI Agent One-Click Deploy Prompt (with Fix Playbook) | [docs/AI_AGENT_DEPLOY_PROMPT.md](docs/AI_AGENT_DEPLOY_PROMPT.md) | [docs/AI_AGENT_DEPLOY_PROMPT_zh.md](docs/AI_AGENT_DEPLOY_PROMPT_zh.md) |
 | Architecture & Safety | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | [docs/ARCHITECTURE_zh.md](docs/ARCHITECTURE_zh.md) |
 | Device & OTA Porting Guide | [docs/PORTING_GUIDE.md](docs/PORTING_GUIDE.md) | [docs/PORTING_GUIDE_zh.md](docs/PORTING_GUIDE_zh.md) |
 | Hardware Support Matrix | [docs/HARDWARE_MATRIX.md](docs/HARDWARE_MATRIX.md) | [docs/HARDWARE_MATRIX_zh.md](docs/HARDWARE_MATRIX_zh.md) |

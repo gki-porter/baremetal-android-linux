@@ -7,6 +7,8 @@
 
 ---
 
+> **想让 AI 全程代办？** 直接复制 [AI Agent 小白一键部署提示词](AI_AGENT_DEPLOY_PROMPT_zh.md) 发给你的 AI（Antigravity / Claude Code / Codex / Cursor 等），它会自动体检、排错并一步步带你完成。
+
 ## 1. 开始前的 5 样准备
 
 | 准备项 | 说明 |
